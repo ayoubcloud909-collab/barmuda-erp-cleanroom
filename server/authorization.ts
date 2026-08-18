@@ -14,14 +14,19 @@ import {
   users,
 } from "../drizzle/schema";
 import { getDb } from "./db";
-import type { RoleCreateInput, RolePermissionsUpdateInput } from "./accessContracts";
+import type { MembershipRolesUpdateInput, PermissionOverrideCreateInput, RoleCreateInput, RolePermissionsUpdateInput } from "./accessContracts";
 
 export const PERMISSION_CATALOG = [
   { code: "customers.view", module: "customers", displayName: "استعراض العملاء", sensitivity: "standard" },
   { code: "customers.manage", module: "customers", displayName: "إدارة العملاء", sensitivity: "elevated" },
+  { code: "customers.credit.override", module: "customers", displayName: "تجاوز سقف ائتمان العميل", sensitivity: "critical" },
+  { code: "catalog.products.view", module: "catalog", displayName: "استعراض كتالوج الخدمات", sensitivity: "standard" },
+  { code: "catalog.products.manage", module: "catalog", displayName: "إدارة منتجات وخدمات الكتالوج", sensitivity: "elevated" },
   { code: "pos.invoice.create", module: "pos", displayName: "إنشاء فاتورة بيع", sensitivity: "elevated" },
   { code: "pos.discount.apply", module: "pos", displayName: "تطبيق خصم", sensitivity: "elevated" },
+  { code: "pos.price.override", module: "pos", displayName: "تجاوز الحد الأدنى لسعر البيع", sensitivity: "critical" },
   { code: "pos.refund.process", module: "pos", displayName: "معالجة استرداد", sensitivity: "critical" },
+  { code: "pos.invoice.post", module: "pos", displayName: "اعتماد فاتورة متوازنة", sensitivity: "critical" },
   { code: "invoices.post", module: "invoices", displayName: "ترحيل فاتورة", sensitivity: "critical" },
   { code: "invoices.void", module: "invoices", displayName: "إلغاء فاتورة", sensitivity: "critical" },
   { code: "treasury.vouchers.create", module: "treasury", displayName: "إنشاء سند خزينة", sensitivity: "elevated" },
@@ -318,4 +323,97 @@ export async function updateManagedRolePermissions(userId: number, input: RolePe
   });
   await bumpAffectedMembershipRevisions(role.id);
   return { roleId: role.id, permissionRevisionUpdated: true };
+}
+
+async function countOtherMembershipsWithAccessManagement(companyId: string, excludedMembershipId: string) {
+  const database = await requireDatabase();
+  const [result] = await database
+    .select({ count: countDistinct(membershipRoles.membershipId) })
+    .from(membershipRoles)
+    .innerJoin(companyMemberships, and(eq(companyMemberships.id, membershipRoles.membershipId), eq(companyMemberships.companyId, companyId), eq(companyMemberships.status, "active")))
+    .innerJoin(rolePermissions, eq(rolePermissions.roleId, membershipRoles.roleId))
+    .innerJoin(permissions, and(eq(permissions.id, rolePermissions.permissionId), eq(permissions.code, "access.roles.manage")))
+    .where(ne(membershipRoles.membershipId, excludedMembershipId));
+  return Number(result?.count ?? 0);
+}
+
+export async function getMembershipManagementData(userId: number) {
+  const context = await requirePermission(userId, "access.roles.manage");
+  const database = await requireDatabase();
+  const membershipRows = await database
+    .select({ id: companyMemberships.id, userId: companyMemberships.userId, name: users.name, email: users.email, status: companyMemberships.status, isOwner: companyMemberships.isOwner, permissionRevision: companyMemberships.permissionRevision })
+    .from(companyMemberships)
+    .innerJoin(users, eq(users.id, companyMemberships.userId))
+    .where(eq(companyMemberships.companyId, context.companyId))
+    .orderBy(desc(companyMemberships.isOwner), users.name);
+  const roleRows = await database.select({ id: roles.id, displayName: roles.displayName }).from(roles).where(and(eq(roles.companyId, context.companyId), eq(roles.status, "active"))).orderBy(roles.displayName);
+  const assignmentRows = await database
+    .select({ membershipId: membershipRoles.membershipId, roleId: membershipRoles.roleId, roleName: roles.displayName, branchId: membershipRoles.branchId })
+    .from(membershipRoles)
+    .innerJoin(roles, eq(roles.id, membershipRoles.roleId))
+    .innerJoin(companyMemberships, eq(companyMemberships.id, membershipRoles.membershipId))
+    .where(eq(companyMemberships.companyId, context.companyId));
+  const overrideRows = await database
+    .select({ membershipId: userPermissionOverrides.membershipId, id: userPermissionOverrides.id, code: permissions.code, effect: userPermissionOverrides.effect, reason: userPermissionOverrides.reason, expiresAt: userPermissionOverrides.expiresAt })
+    .from(userPermissionOverrides)
+    .innerJoin(permissions, eq(permissions.id, userPermissionOverrides.permissionId))
+    .innerJoin(companyMemberships, eq(companyMemberships.id, userPermissionOverrides.membershipId))
+    .where(eq(companyMemberships.companyId, context.companyId));
+
+  return {
+    roles: roleRows,
+    memberships: membershipRows.map(membership => ({
+      ...membership,
+      roleIds: assignmentRows.filter(row => row.membershipId === membership.id).map(row => row.roleId),
+      roles: assignmentRows.filter(row => row.membershipId === membership.id).map(row => ({ id: row.roleId, displayName: row.roleName, branchId: row.branchId })),
+      overrides: overrideRows.filter(row => row.membershipId === membership.id),
+    })),
+  };
+}
+
+export async function updateMembershipRoles(userId: number, input: MembershipRolesUpdateInput) {
+  const context = await requirePermission(userId, "access.roles.manage");
+  const database = await requireDatabase();
+  const [membership] = await database.select().from(companyMemberships).where(and(eq(companyMemberships.id, input.membershipId), eq(companyMemberships.companyId, context.companyId))).limit(1);
+  if (!membership) throw new TRPCError({ code: "NOT_FOUND", message: "العضوية المطلوبة لا تنتمي إلى المؤسسة النشطة." });
+  const activeRoles = input.roleIds.length === 0 ? [] : await database.select({ id: roles.id }).from(roles).where(and(inArray(roles.id, Array.from(new Set(input.roleIds))), eq(roles.companyId, context.companyId), eq(roles.status, "active")));
+  if (activeRoles.length !== Array.from(new Set(input.roleIds)).length) throw new TRPCError({ code: "BAD_REQUEST", message: "تتضمن العضوية دورا غير نشط أو لا ينتمي إلى المؤسسة." });
+  const nextRoleIds = activeRoles.map(role => role.id);
+  const nextManageRows = nextRoleIds.length === 0 ? [] : await database
+    .select({ id: roles.id })
+    .from(roles)
+    .innerJoin(rolePermissions, eq(rolePermissions.roleId, roles.id))
+    .innerJoin(permissions, and(eq(permissions.id, rolePermissions.permissionId), eq(permissions.code, "access.roles.manage")))
+    .where(inArray(roles.id, nextRoleIds));
+  if (nextManageRows.length === 0 && !(await countOtherMembershipsWithAccessManagement(context.companyId, membership.id))) {
+    throw new TRPCError({ code: "CONFLICT", message: "لا يمكن إزالة آخر عضوية تملك مسار إدارة الأدوار." });
+  }
+
+  await database.transaction(async transaction => {
+    await transaction.delete(membershipRoles).where(eq(membershipRoles.membershipId, membership.id));
+    if (nextRoleIds.length > 0) await transaction.insert(membershipRoles).values(nextRoleIds.map(roleId => ({ id: nanoid(18), membershipId: membership.id, roleId, branchId: membership.defaultBranchId })));
+    await transaction.update(companyMemberships).set({ permissionRevision: sql`${companyMemberships.permissionRevision} + 1` }).where(eq(companyMemberships.id, membership.id));
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId: userId, action: "authorization.membership.roles_updated", subjectType: "company_membership", subjectId: membership.id, metadata: { roleIds: nextRoleIds } });
+  });
+  return { membershipId: membership.id, permissionRevisionUpdated: true };
+}
+
+export async function createPermissionOverride(userId: number, input: PermissionOverrideCreateInput) {
+  const context = await requirePermission(userId, "access.overrides.manage");
+  const database = await requireDatabase();
+  const [membership] = await database.select().from(companyMemberships).where(and(eq(companyMemberships.id, input.membershipId), eq(companyMemberships.companyId, context.companyId))).limit(1);
+  if (!membership) throw new TRPCError({ code: "NOT_FOUND", message: "العضوية المطلوبة لا تنتمي إلى المؤسسة النشطة." });
+  const [permission] = await database.select().from(permissions).where(and(eq(permissions.code, input.permissionCode), eq(permissions.status, "active"))).limit(1);
+  if (!permission) throw new TRPCError({ code: "BAD_REQUEST", message: "الصلاحية المطلوبة غير معتمدة." });
+  if (input.expiresAt && input.expiresAt <= new Date()) throw new TRPCError({ code: "BAD_REQUEST", message: "يجب أن يكون انتهاء الاستثناء في المستقبل." });
+  if (input.effect === "deny" && input.permissionCode === "access.roles.manage" && !(await countOtherMembershipsWithAccessManagement(context.companyId, membership.id))) {
+    throw new TRPCError({ code: "CONFLICT", message: "لا يمكن حجب آخر مسار لإدارة الأدوار داخل المؤسسة." });
+  }
+  const overrideId = nanoid(18);
+  await database.transaction(async transaction => {
+    await transaction.insert(userPermissionOverrides).values({ id: overrideId, membershipId: membership.id, permissionId: permission.id, effect: input.effect, branchId: membership.defaultBranchId, reason: input.reason, expiresAt: input.expiresAt ?? null, createdBy: userId });
+    await transaction.update(companyMemberships).set({ permissionRevision: sql`${companyMemberships.permissionRevision} + 1` }).where(eq(companyMemberships.id, membership.id));
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId: userId, action: "authorization.override.created", subjectType: "company_membership", subjectId: membership.id, metadata: { overrideId, permissionCode: input.permissionCode, effect: input.effect, expiresAt: input.expiresAt ?? null } });
+  });
+  return { overrideId, permissionRevisionUpdated: true };
 }

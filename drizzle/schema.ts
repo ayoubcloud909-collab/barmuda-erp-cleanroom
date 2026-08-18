@@ -162,6 +162,44 @@ export const userPermissionOverrides = mysqlTable(
   table => [index("permission_overrides_membership_idx").on(table.membershipId), index("permission_overrides_expiry_idx").on(table.expiresAt)],
 );
 
+/** Company-owned product categorization, optionally limited to one branch in future releases. */
+export const serviceCategories = mysqlTable(
+  "service_categories",
+  {
+    id: varchar("id", { length: 24 }).primaryKey(),
+    companyId: varchar("companyId", { length: 24 }).notNull().references(() => companies.id),
+    branchId: varchar("branchId", { length: 24 }).references(() => branches.id),
+    name: varchar("name", { length: 200 }).notNull(),
+    code: varchar("code", { length: 64 }).notNull(),
+    isActive: boolean("isActive").default(true).notNull(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  table => [uniqueIndex("service_categories_company_code_idx").on(table.companyId, table.code), index("service_categories_company_active_idx").on(table.companyId, table.isActive)],
+);
+
+/** Catalog record carrying cost-source currency and LYD retail safety boundaries. */
+export const serviceProducts = mysqlTable(
+  "service_products",
+  {
+    id: varchar("id", { length: 24 }).primaryKey(),
+    companyId: varchar("companyId", { length: 24 }).notNull().references(() => companies.id),
+    branchId: varchar("branchId", { length: 24 }).references(() => branches.id),
+    categoryId: varchar("categoryId", { length: 24 }).notNull().references(() => serviceCategories.id),
+    name: varchar("name", { length: 240 }).notNull(),
+    sku: varchar("sku", { length: 96 }).notNull(),
+    costCurrency: mysqlEnum("costCurrency", ["USD", "LYD"]).notNull(),
+    costPrice: decimal("costPrice", { precision: 18, scale: 3 }).notNull(),
+    sellPriceLyd: decimal("sellPriceLyd", { precision: 18, scale: 3 }).notNull(),
+    minSellPriceLyd: decimal("minSellPriceLyd", { precision: 18, scale: 3 }).notNull(),
+    isActive: boolean("isActive").default(true).notNull(),
+    createdBy: int("createdBy").notNull().references(() => users.id),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  table => [uniqueIndex("service_products_company_sku_idx").on(table.companyId, table.sku), index("service_products_company_category_active_idx").on(table.companyId, table.categoryId, table.isActive)],
+);
+
 /** A counterparty scoped to the company and branch that owns its operational record. */
 export const customers = mysqlTable(
   "customers",
@@ -178,6 +216,8 @@ export const customers = mysqlTable(
     status: mysqlEnum("status", ["active", "archived"]).default("active").notNull(),
     phone: varchar("phone", { length: 32 }),
     email: varchar("email", { length: 320 }),
+    creditLimitLyd: decimal("creditLimitLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    creditOutstandingLyd: decimal("creditOutstandingLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
     createdBy: int("createdBy")
       .notNull()
       .references(() => users.id),
@@ -185,6 +225,79 @@ export const customers = mysqlTable(
     updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
   },
   table => [index("customers_company_branch_name_idx").on(table.companyId, table.branchId, table.displayName), index("customers_company_status_idx").on(table.companyId, table.status)],
+);
+
+/** Formal LYD invoice header. FX cash conversion remains a separate module and can be referenced later. */
+export const invoices = mysqlTable(
+  "invoices",
+  {
+    id: varchar("id", { length: 24 }).primaryKey(),
+    companyId: varchar("companyId", { length: 24 }).notNull().references(() => companies.id),
+    branchId: varchar("branchId", { length: 24 }).notNull().references(() => branches.id),
+    shiftId: varchar("shiftId", { length: 24 }),
+    customerId: varchar("customerId", { length: 24 }).references(() => customers.id),
+    invoiceNumber: varchar("invoiceNumber", { length: 64 }).notNull(),
+    status: mysqlEnum("status", ["draft", "pending_payment", "posted", "voided"]).default("draft").notNull(),
+    totalBeforeDiscountLyd: decimal("totalBeforeDiscountLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    totalDiscountLyd: decimal("totalDiscountLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    totalLyd: decimal("totalLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    totalCostLyd: decimal("totalCostLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    totalPaidLyd: decimal("totalPaidLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    totalCreditLyd: decimal("totalCreditLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    fxTradeId: varchar("fxTradeId", { length: 24 }),
+    postedAt: timestamp("postedAt"),
+    voidedAt: timestamp("voidedAt"),
+    createdBy: int("createdBy").notNull().references(() => users.id),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  table => [uniqueIndex("invoices_company_number_idx").on(table.companyId, table.invoiceNumber), index("invoices_company_branch_status_idx").on(table.companyId, table.branchId, table.status), index("invoices_customer_idx").on(table.customerId)],
+);
+
+/** Immutable product, pricing, cost, and approval snapshot for one invoice line. */
+export const invoiceItems = mysqlTable(
+  "invoice_items",
+  {
+    id: varchar("id", { length: 24 }).primaryKey(),
+    invoiceId: varchar("invoiceId", { length: 24 }).notNull().references(() => invoices.id),
+    productId: varchar("productId", { length: 24 }).notNull().references(() => serviceProducts.id),
+    productNameSnapshot: varchar("productNameSnapshot", { length: 240 }).notNull(),
+    skuSnapshot: varchar("skuSnapshot", { length: 96 }).notNull(),
+    quantity: decimal("quantity", { precision: 18, scale: 3 }).notNull(),
+    costCurrencySnapshot: mysqlEnum("costCurrencySnapshot", ["USD", "LYD"]).notNull(),
+    unitCostSourceSnapshot: decimal("unitCostSourceSnapshot", { precision: 18, scale: 3 }).notNull(),
+    costExchangeRateLyd: decimal("costExchangeRateLyd", { precision: 18, scale: 6 }).default("1.000000").notNull(),
+    unitCostLyd: decimal("unitCostLyd", { precision: 18, scale: 3 }).notNull(),
+    standardUnitPriceLyd: decimal("standardUnitPriceLyd", { precision: 18, scale: 3 }).notNull(),
+    minUnitPriceLyd: decimal("minUnitPriceLyd", { precision: 18, scale: 3 }).notNull(),
+    appliedUnitPriceLyd: decimal("appliedUnitPriceLyd", { precision: 18, scale: 3 }).notNull(),
+    discountLyd: decimal("discountLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    lineTotalLyd: decimal("lineTotalLyd", { precision: 18, scale: 3 }).notNull(),
+    pricingOverrideReason: varchar("pricingOverrideReason", { length: 500 }),
+    pricingOverrideBy: int("pricingOverrideBy").references(() => users.id),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  table => [index("invoice_items_invoice_idx").on(table.invoiceId), index("invoice_items_product_idx").on(table.productId)],
+);
+
+/** One or more positive LYD settlement lines that must balance the posted invoice exactly. */
+export const invoicePayments = mysqlTable(
+  "invoice_payments",
+  {
+    id: varchar("id", { length: 24 }).primaryKey(),
+    invoiceId: varchar("invoiceId", { length: 24 }).notNull().references(() => invoices.id),
+    companyId: varchar("companyId", { length: 24 }).notNull().references(() => companies.id),
+    branchId: varchar("branchId", { length: 24 }).notNull().references(() => branches.id),
+    paymentMethod: mysqlEnum("paymentMethod", ["cash", "bank_transfer", "client_wallet", "credit_debt"]).notNull(),
+    amountLyd: decimal("amountLyd", { precision: 18, scale: 3 }).notNull(),
+    treasuryId: varchar("treasuryId", { length: 24 }),
+    referenceNo: varchar("referenceNo", { length: 160 }),
+    creditDueAt: timestamp("creditDueAt"),
+    walletReference: varchar("walletReference", { length: 160 }),
+    createdBy: int("createdBy").notNull().references(() => users.id),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  table => [index("invoice_payments_invoice_idx").on(table.invoiceId), index("invoice_payments_company_branch_idx").on(table.companyId, table.branchId)],
 );
 
 /** A controlled account per customer and supported currency, isolated by company and branch. */

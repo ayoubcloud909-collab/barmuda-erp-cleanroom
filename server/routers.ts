@@ -5,8 +5,8 @@ import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { protectedProcedure, publicProcedure, router } from "./_core/trpc";
 import { customerCreateSchema } from "./customerContracts";
-import { createManagedRole, getRoleManagementData, updateManagedRolePermissions } from "./authorization";
-import { roleCreateSchema, rolePermissionsUpdateSchema } from "./accessContracts";
+import { createManagedRole, createPermissionOverride, getMembershipManagementData, getRoleManagementData, updateManagedRolePermissions, updateMembershipRoles } from "./authorization";
+import { membershipRolesUpdateSchema, permissionOverrideCreateSchema, roleCreateSchema, rolePermissionsUpdateSchema } from "./accessContracts";
 
 export const appRouter = router({
   system: systemRouter,
@@ -31,6 +31,11 @@ export const appRouter = router({
         return { roleId };
       }),
       updatePermissions: protectedProcedure.input(rolePermissionsUpdateSchema).mutation(({ ctx, input }) => updateManagedRolePermissions(ctx.user.id, input)),
+    }),
+    memberships: router({
+      list: protectedProcedure.query(({ ctx }) => getMembershipManagementData(ctx.user.id)),
+      updateRoles: protectedProcedure.input(membershipRolesUpdateSchema).mutation(({ ctx, input }) => updateMembershipRoles(ctx.user.id, input)),
+      createOverride: protectedProcedure.input(permissionOverrideCreateSchema).mutation(({ ctx, input }) => createPermissionOverride(ctx.user.id, input)),
     }),
   }),
   customers: router({
