@@ -1,28 +1,48 @@
 import { COOKIE_NAME } from "@shared/const";
+import { getAuthorizationContext, requirePermission } from "./authorization";
+import { createCustomer, listCustomers } from "./db";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
-import { publicProcedure, router } from "./_core/trpc";
+import { protectedProcedure, publicProcedure, router } from "./_core/trpc";
+import { customerCreateSchema } from "./customerContracts";
+import { createManagedRole, getRoleManagementData, updateManagedRolePermissions } from "./authorization";
+import { roleCreateSchema, rolePermissionsUpdateSchema } from "./accessContracts";
 
 export const appRouter = router({
-    // if you need to use socket.io, read and register route in server/_core/index.ts, all api should start with '/api/' so that the gateway can route correctly
   system: systemRouter,
   auth: router({
     me: publicProcedure.query(opts => opts.ctx.user),
     logout: publicProcedure.mutation(({ ctx }) => {
       const cookieOptions = getSessionCookieOptions(ctx.req);
       ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
-      return {
-        success: true,
-      } as const;
+      return { success: true } as const;
     }),
   }),
-
-  // TODO: add feature routers here, e.g.
-  // todo: router({
-  //   list: protectedProcedure.query(({ ctx }) =>
-  //     db.getUserTodos(ctx.user.id)
-  //   ),
-  // }),
+  access: router({
+    context: protectedProcedure.query(async ({ ctx }) => {
+      const context = await getAuthorizationContext(ctx.user.id);
+      if (!context) return { membership: null, permissions: [] as string[] };
+      return { membership: { companyId: context.companyId, branchId: context.branchId, revision: context.permissionRevision }, permissions: context.permissions };
+    }),
+    roles: router({
+      catalog: protectedProcedure.query(({ ctx }) => getRoleManagementData(ctx.user.id)),
+      create: protectedProcedure.input(roleCreateSchema).mutation(async ({ ctx, input }) => {
+        const roleId = await createManagedRole(ctx.user.id, input);
+        return { roleId };
+      }),
+      updatePermissions: protectedProcedure.input(rolePermissionsUpdateSchema).mutation(({ ctx, input }) => updateManagedRolePermissions(ctx.user.id, input)),
+    }),
+  }),
+  customers: router({
+    list: protectedProcedure.query(async ({ ctx }) => {
+      const context = await requirePermission(ctx.user.id, "customers.view");
+      return listCustomers(context);
+    }),
+    create: protectedProcedure.input(customerCreateSchema).mutation(async ({ ctx, input }) => {
+      const context = await requirePermission(ctx.user.id, "customers.manage");
+      return createCustomer(input, ctx.user.id, context);
+    }),
+  }),
 });
 
 export type AppRouter = typeof appRouter;

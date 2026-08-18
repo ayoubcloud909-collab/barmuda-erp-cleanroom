@@ -1,5 +1,27 @@
 {
   "version": "7",
   "dialect": "mysql",
-  "entries": []
+  "entries": [
+    {
+      "idx": 0,
+      "version": "5",
+      "when": 1787073000030,
+      "tag": "0000_hard_carlie_cooper",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "5",
+      "when": 1787073579557,
+      "tag": "0001_complete_scream",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "5",
+      "when": 1787074871061,
+      "tag": "0002_flaky_sheva_callister",
+      "breakpoints": true
+    }
+  ]
 }

@@ -1,42 +1,47 @@
 import { Toaster } from "@/components/ui/sonner";
-import { TooltipProvider } from "@/components/ui/tooltip";
-import NotFound from "@/pages/NotFound";
-import { Route, Switch } from "wouter";
+import { findErpModule } from "@/lib/erp-navigation";
+import DashboardLayout from "./components/DashboardLayout";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { ThemeProvider } from "./contexts/ThemeContext";
-import Home from "./pages/Home";
+import DashboardHome from "./pages/DashboardHome";
+import CustomersWorkspace from "./pages/CustomersWorkspace";
+import AccessRolesWorkspace from "./pages/AccessRolesWorkspace";
+import ErpModulePlaceholder from "./pages/ErpModulePlaceholder";
+import NotFound from "./pages/NotFound";
+import { Route, Switch } from "wouter";
+
+function ModuleRoute({ path }: { path: string }) {
+  const module = findErpModule(path);
+  return module ? <ErpModulePlaceholder module={module} /> : <NotFound />;
+}
 
 function Router() {
-  // make sure to consider if you need authentication for certain routes
   return (
-    <Switch>
-      <Route path={"/"} component={Home} />
-      <Route path={"/404"} component={NotFound} />
-      {/* Final fallback route */}
-      <Route component={NotFound} />
-    </Switch>
+    <DashboardLayout>
+      <Switch>
+        <Route path="/" component={DashboardHome} />
+        <Route path="/sales">{() => <ModuleRoute path="/sales" />}</Route>
+        <Route path="/catalog">{() => <ModuleRoute path="/catalog" />}</Route>
+        <Route path="/customers" component={CustomersWorkspace} />
+        <Route path="/treasury">{() => <ModuleRoute path="/treasury" />}</Route>
+        <Route path="/payments">{() => <ModuleRoute path="/payments" />}</Route>
+        <Route path="/finance">{() => <ModuleRoute path="/finance" />}</Route>
+        <Route path="/operations">{() => <ModuleRoute path="/operations" />}</Route>
+        <Route path="/reports">{() => <ModuleRoute path="/reports" />}</Route>
+        <Route path="/settings" component={AccessRolesWorkspace} />
+        <Route component={NotFound} />
+      </Switch>
+    </DashboardLayout>
   );
 }
 
-// NOTE: About Theme
-// - First choose a default theme according to your design style (dark or light bg), than change color palette in index.css
-//   to keep consistent foreground/background color across components
-// - If you want to make theme switchable, pass `switchable` ThemeProvider and use `useTheme` hook
-
-function App() {
+export default function App() {
   return (
     <ErrorBoundary>
-      <ThemeProvider
-        defaultTheme="light"
-        // switchable
-      >
-        <TooltipProvider>
-          <Toaster />
-          <Router />
-        </TooltipProvider>
+      <ThemeProvider defaultTheme="light">
+        <Router />
+        <Toaster richColors position="top-center" dir="rtl" />
       </ThemeProvider>
     </ErrorBoundary>
   );
 }
-
-export default App;
