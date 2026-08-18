@@ -5,6 +5,7 @@ import ErrorBoundary from "./components/ErrorBoundary";
 import { ThemeProvider } from "./contexts/ThemeContext";
 import DashboardHome from "./pages/DashboardHome";
 import CustomersWorkspace from "./pages/CustomersWorkspace";
+import CatalogWorkspace from "./pages/CatalogWorkspace";
 import AccessRolesWorkspace from "./pages/AccessRolesWorkspace";
 import ErpModulePlaceholder from "./pages/ErpModulePlaceholder";
 import NotFound from "./pages/NotFound";
@@ -21,7 +22,7 @@ function Router() {
       <Switch>
         <Route path="/" component={DashboardHome} />
         <Route path="/sales">{() => <ModuleRoute path="/sales" />}</Route>
-        <Route path="/catalog">{() => <ModuleRoute path="/catalog" />}</Route>
+        <Route path="/catalog" component={CatalogWorkspace} />
         <Route path="/customers" component={CustomersWorkspace} />
         <Route path="/treasury">{() => <ModuleRoute path="/treasury" />}</Route>
         <Route path="/payments">{() => <ModuleRoute path="/payments" />}</Route>
