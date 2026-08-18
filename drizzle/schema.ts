@@ -200,6 +200,22 @@ export const serviceProducts = mysqlTable(
   table => [uniqueIndex("service_products_company_sku_idx").on(table.companyId, table.sku), index("service_products_company_category_active_idx").on(table.companyId, table.categoryId, table.isActive)],
 );
 
+/** Immutable, manually approved USD-to-LYD rate history for the company. */
+export const exchangeRates = mysqlTable(
+  "exchange_rates",
+  {
+    id: varchar("id", { length: 24 }).primaryKey(),
+    companyId: varchar("companyId", { length: 24 }).notNull().references(() => companies.id),
+    buyRateLyd: decimal("buyRateLyd", { precision: 18, scale: 6 }).notNull(),
+    sellRateLyd: decimal("sellRateLyd", { precision: 18, scale: 6 }).notNull(),
+    effectiveAt: timestamp("effectiveAt").notNull(),
+    note: varchar("note", { length: 500 }),
+    createdBy: int("createdBy").notNull().references(() => users.id),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  table => [index("exchange_rates_company_effective_idx").on(table.companyId, table.effectiveAt)],
+);
+
 /** A counterparty scoped to the company and branch that owns its operational record. */
 export const customers = mysqlTable(
   "customers",
@@ -244,7 +260,10 @@ export const invoices = mysqlTable(
     totalCostLyd: decimal("totalCostLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
     totalPaidLyd: decimal("totalPaidLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
     totalCreditLyd: decimal("totalCreditLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    exchangeRateLyd: decimal("exchangeRateLyd", { precision: 18, scale: 6 }).default("1.000000").notNull(),
     fxTradeId: varchar("fxTradeId", { length: 24 }),
+    dueDate: timestamp("dueDate"),
+    creditTermsDays: int("creditTermsDays").default(30).notNull(),
     postedAt: timestamp("postedAt"),
     voidedAt: timestamp("voidedAt"),
     createdBy: int("createdBy").notNull().references(() => users.id),
@@ -252,6 +271,18 @@ export const invoices = mysqlTable(
     updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
   },
   table => [uniqueIndex("invoices_company_number_idx").on(table.companyId, table.invoiceNumber), index("invoices_company_branch_status_idx").on(table.companyId, table.branchId, table.status), index("invoices_customer_idx").on(table.customerId)],
+);
+
+/** One atomic sequence per company and fiscal year, reserving invoice identifiers inside invoice transactions. */
+export const invoiceSequences = mysqlTable(
+  "invoice_sequences",
+  {
+    companyId: varchar("companyId", { length: 24 }).notNull().references(() => companies.id),
+    fiscalYear: int("fiscalYear").notNull(),
+    lastNumber: int("lastNumber").default(0).notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  table => [uniqueIndex("invoice_sequences_company_year_idx").on(table.companyId, table.fiscalYear)],
 );
 
 /** Immutable product, pricing, cost, and approval snapshot for one invoice line. */
@@ -266,6 +297,7 @@ export const invoiceItems = mysqlTable(
     quantity: decimal("quantity", { precision: 18, scale: 3 }).notNull(),
     costCurrencySnapshot: mysqlEnum("costCurrencySnapshot", ["USD", "LYD"]).notNull(),
     unitCostSourceSnapshot: decimal("unitCostSourceSnapshot", { precision: 18, scale: 3 }).notNull(),
+    unitCostUsd: decimal("unitCostUsd", { precision: 18, scale: 3 }),
     costExchangeRateLyd: decimal("costExchangeRateLyd", { precision: 18, scale: 6 }).default("1.000000").notNull(),
     unitCostLyd: decimal("unitCostLyd", { precision: 18, scale: 3 }).notNull(),
     standardUnitPriceLyd: decimal("standardUnitPriceLyd", { precision: 18, scale: 3 }).notNull(),

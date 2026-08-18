@@ -1,11 +1,12 @@
 import { and, desc, eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { nanoid } from "nanoid";
-import { auditEvents, customerAccounts, customers, InsertUser, serviceCategories, serviceProducts, users } from "../drizzle/schema";
+import { auditEvents, customerAccounts, customers, exchangeRates, InsertUser, serviceCategories, serviceProducts, users } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import type { AuthorizationContext } from "./authorization";
 import type { CustomerCreateInput } from "./customerContracts";
 import type { CategoryCreateInput, ProductCreateInput } from "./catalogContracts";
+import type { ExchangeRateCreateInput } from "./exchangeRateContracts";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 
@@ -160,6 +161,22 @@ export async function createProduct(input: ProductCreateInput, actorUserId: numb
   await database.transaction(async transaction => {
     await transaction.insert(serviceProducts).values({ id, companyId: context.companyId, branchId: context.branchId, categoryId: category.id, name: input.name, sku: input.sku, costCurrency: input.costCurrency, costPrice: input.costPrice, sellPriceLyd: input.sellPriceLyd, minSellPriceLyd: input.minSellPriceLyd, createdBy: actorUserId });
     await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "catalog.product.created", subjectType: "service_product", subjectId: id, metadata: { sku: input.sku, costCurrency: input.costCurrency } });
+  });
+  return { id };
+}
+
+export async function listExchangeRates(context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  return database.select().from(exchangeRates).where(eq(exchangeRates.companyId, context.companyId)).orderBy(desc(exchangeRates.effectiveAt));
+}
+
+export async function createExchangeRate(input: ExchangeRateCreateInput, actorUserId: number, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const [previous] = await database.select().from(exchangeRates).where(eq(exchangeRates.companyId, context.companyId)).orderBy(desc(exchangeRates.effectiveAt)).limit(1);
+  const id = nanoid(18);
+  await database.transaction(async transaction => {
+    await transaction.insert(exchangeRates).values({ id, companyId: context.companyId, buyRateLyd: input.buyRateLyd, sellRateLyd: input.sellRateLyd, effectiveAt: input.effectiveAt, note: input.note ?? null, createdBy: actorUserId });
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "fx.rate.created", subjectType: "exchange_rate", subjectId: id, metadata: { previous: previous ? { buyRateLyd: previous.buyRateLyd, sellRateLyd: previous.sellRateLyd, effectiveAt: previous.effectiveAt } : null, next: { buyRateLyd: input.buyRateLyd, sellRateLyd: input.sellRateLyd, effectiveAt: input.effectiveAt } } });
   });
   return { id };
 }
