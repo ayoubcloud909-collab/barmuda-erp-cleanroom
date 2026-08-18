@@ -39,9 +39,64 @@ export const companySettings = mysqlTable("company_settings", {
   companyId: varchar("companyId", { length: 24 }).primaryKey().references(() => companies.id),
   enableStrictShiftLock: boolean("enableStrictShiftLock").default(false).notNull(),
   requireCancelReason: boolean("requireCancelReason").default(false).notNull(),
+  enableTax: boolean("enableTax").default(false).notNull(),
+  defaultTaxRate: decimal("defaultTaxRate", { precision: 5, scale: 2 }).default("0.00").notNull(),
+  taxNumber: varchar("taxNumber", { length: 50 }),
   updatedBy: int("updatedBy").references(() => users.id),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 });
+
+/** Company-scoped chart of accounts. Accounts are archived rather than deleted once used in a journal. */
+export const chartAccounts = mysqlTable(
+  "chart_accounts",
+  {
+    id: varchar("id", { length: 24 }).primaryKey(),
+    companyId: varchar("companyId", { length: 24 }).notNull().references(() => companies.id),
+    code: varchar("code", { length: 16 }).notNull(),
+    nameAr: varchar("nameAr", { length: 240 }).notNull(),
+    category: mysqlEnum("category", ["current_asset", "current_liability", "equity", "revenue", "cost_of_sales"]).notNull(),
+    normalBalance: mysqlEnum("normalBalance", ["debit", "credit"]).notNull(),
+    isPostable: boolean("isPostable").default(true).notNull(),
+    isActive: boolean("isActive").default(true).notNull(),
+    createdBy: int("createdBy").notNull().references(() => users.id),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  table => [uniqueIndex("chart_accounts_company_code_idx").on(table.companyId, table.code)],
+);
+
+/** Immutable posted journal header; reversals reference, not overwrite, their source entry. */
+export const journalEntries = mysqlTable(
+  "journal_entries",
+  {
+    id: varchar("id", { length: 24 }).primaryKey(),
+    companyId: varchar("companyId", { length: 24 }).notNull().references(() => companies.id),
+    branchId: varchar("branchId", { length: 24 }).notNull().references(() => branches.id),
+    sourceType: varchar("sourceType", { length: 64 }).notNull(),
+    sourceId: varchar("sourceId", { length: 24 }).notNull(),
+    description: varchar("description", { length: 500 }).notNull(),
+    status: mysqlEnum("status", ["posted", "reversed"]).default("posted").notNull(),
+    reversedEntryId: varchar("reversedEntryId", { length: 24 }),
+    postedAt: timestamp("postedAt").defaultNow().notNull(),
+    createdBy: int("createdBy").notNull().references(() => users.id),
+  },
+  table => [index("journal_entries_company_branch_posted_idx").on(table.companyId, table.branchId, table.postedAt), index("journal_entries_source_idx").on(table.sourceType, table.sourceId)],
+);
+
+/** Debit and credit lines for a posted entry; service code verifies exact balance before storage. */
+export const journalLines = mysqlTable(
+  "journal_lines",
+  {
+    id: varchar("id", { length: 24 }).primaryKey(),
+    journalEntryId: varchar("journalEntryId", { length: 24 }).notNull().references(() => journalEntries.id),
+    accountId: varchar("accountId", { length: 24 }).notNull().references(() => chartAccounts.id),
+    debitLyd: decimal("debitLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    creditLyd: decimal("creditLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    memo: varchar("memo", { length: 500 }),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  table => [index("journal_lines_entry_idx").on(table.journalEntryId), index("journal_lines_account_idx").on(table.accountId)],
+);
 
 /** Operational subdivision inside one company. */
 export const branches = mysqlTable(
@@ -269,6 +324,9 @@ export const invoices = mysqlTable(
     totalCostLyd: decimal("totalCostLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
     totalPaidLyd: decimal("totalPaidLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
     totalCreditLyd: decimal("totalCreditLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    taxEnabledSnapshot: boolean("taxEnabledSnapshot").default(false).notNull(),
+    taxRateSnapshot: decimal("taxRateSnapshot", { precision: 5, scale: 2 }).default("0.00").notNull(),
+    taxAmountLyd: decimal("taxAmountLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
     exchangeRateLyd: decimal("exchangeRateLyd", { precision: 18, scale: 6 }).default("1.000000").notNull(),
     fxTradeId: varchar("fxTradeId", { length: 24 }),
     dueDate: timestamp("dueDate"),

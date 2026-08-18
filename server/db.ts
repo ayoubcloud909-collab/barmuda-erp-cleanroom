@@ -1,12 +1,13 @@
 import { and, desc, eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { nanoid } from "nanoid";
-import { auditEvents, customerAccounts, customers, exchangeRates, InsertUser, serviceCategories, serviceProducts, users } from "../drizzle/schema";
+import { auditEvents, companySettings, customerAccounts, customers, exchangeRates, InsertUser, serviceCategories, serviceProducts, users } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import type { AuthorizationContext } from "./authorization";
 import type { CustomerCreateInput } from "./customerContracts";
 import type { CategoryCreateInput, ProductCreateInput } from "./catalogContracts";
 import type { ExchangeRateCreateInput } from "./exchangeRateContracts";
+import type { TaxSettingsUpdateInput } from "./taxSettingsContracts";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 
@@ -179,4 +180,20 @@ export async function createExchangeRate(input: ExchangeRateCreateInput, actorUs
     await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "fx.rate.created", subjectType: "exchange_rate", subjectId: id, metadata: { previous: previous ? { buyRateLyd: previous.buyRateLyd, sellRateLyd: previous.sellRateLyd, effectiveAt: previous.effectiveAt } : null, next: { buyRateLyd: input.buyRateLyd, sellRateLyd: input.sellRateLyd, effectiveAt: input.effectiveAt } } });
   });
   return { id };
+}
+
+export async function getTaxSettings(context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const [settings] = await database.select().from(companySettings).where(eq(companySettings.companyId, context.companyId)).limit(1);
+  return settings ?? { companyId: context.companyId, enableTax: false, defaultTaxRate: "0.00", taxNumber: null, updatedBy: null, updatedAt: null };
+}
+
+export async function updateTaxSettings(input: TaxSettingsUpdateInput, actorUserId: number, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const [previous] = await database.select().from(companySettings).where(eq(companySettings.companyId, context.companyId)).limit(1);
+  await database.transaction(async transaction => {
+    await transaction.insert(companySettings).values({ companyId: context.companyId, enableTax: input.enableTax, defaultTaxRate: input.defaultTaxRate, taxNumber: input.taxNumber ?? null, updatedBy: actorUserId }).onDuplicateKeyUpdate({ set: { enableTax: input.enableTax, defaultTaxRate: input.defaultTaxRate, taxNumber: input.taxNumber ?? null, updatedBy: actorUserId } });
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "tax_settings_updated", subjectType: "company_settings", subjectId: context.companyId, metadata: { before: previous ? { enableTax: previous.enableTax, defaultTaxRate: previous.defaultTaxRate, taxNumber: previous.taxNumber } : null, after: { enableTax: input.enableTax, defaultTaxRate: input.defaultTaxRate, taxNumber: input.taxNumber ?? null }, reason: input.reason } });
+  });
+  return getTaxSettings(context);
 }

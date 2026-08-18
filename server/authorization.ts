@@ -4,8 +4,10 @@ import { nanoid } from "nanoid";
 import {
   auditEvents,
   branches,
+  chartAccounts,
   companies,
   companyMemberships,
+  companySettings,
   membershipRoles,
   permissions,
   rolePermissions,
@@ -15,6 +17,7 @@ import {
 } from "../drizzle/schema";
 import { getDb } from "./db";
 import type { MembershipRolesUpdateInput, PermissionOverrideCreateInput, RoleCreateInput, RolePermissionsUpdateInput } from "./accessContracts";
+import { SYSTEM_ACCOUNT_BASELINE } from "./accountingBaseline";
 
 export const PERMISSION_CATALOG = [
   { code: "customers.view", module: "customers", displayName: "استعراض العملاء", sensitivity: "standard" },
@@ -33,6 +36,7 @@ export const PERMISSION_CATALOG = [
   { code: "treasury.transfer", module: "treasury", displayName: "تحويل بين الخزائن", sensitivity: "critical" },
   { code: "treasury.adjust", module: "treasury", displayName: "تسوية خزينة", sensitivity: "critical" },
   { code: "fx.rates.override", module: "fx", displayName: "تجاوز سعر صرف", sensitivity: "critical" },
+  { code: "accounting.tax.manage", module: "accounting", displayName: "إدارة إعدادات الضريبة", sensitivity: "critical" },
   { code: "reports.daily.view", module: "reports", displayName: "استعراض التقرير اليومي", sensitivity: "standard" },
   { code: "access.roles.manage", module: "access", displayName: "إدارة الأدوار", sensitivity: "critical" },
   { code: "access.overrides.manage", module: "access", displayName: "إدارة الاستثناءات", sensitivity: "critical" },
@@ -86,11 +90,14 @@ async function requireDatabase() {
 async function ensureBootstrapAuthorization(userId: number): Promise<void> {
   const database = await requireDatabase();
   const [existingMembership] = await database
-    .select({ id: companyMemberships.id })
+    .select({ id: companyMemberships.id, companyId: companyMemberships.companyId, defaultBranchId: companyMemberships.defaultBranchId })
     .from(companyMemberships)
     .where(eq(companyMemberships.userId, userId))
     .limit(1);
-  if (existingMembership) return;
+  if (existingMembership) {
+    await ensureBaselineAccounting(existingMembership.companyId, existingMembership.defaultBranchId, userId);
+    return;
+  }
 
   const [user] = await database.select().from(users).where(eq(users.id, userId)).limit(1);
   if (!user || user.role !== "admin") return;
@@ -119,6 +126,15 @@ async function ensureBootstrapAuthorization(userId: number): Promise<void> {
     const branchId = branch?.id ?? nanoid(18);
     if (!branch) {
       await transaction.insert(branches).values({ id: branchId, companyId, displayName: "الفرع الافتراضي", code: "DEFAULT" });
+    }
+
+    const [settings] = await transaction.select().from(companySettings).where(eq(companySettings.companyId, companyId)).limit(1);
+    if (!settings) await transaction.insert(companySettings).values({ companyId, updatedBy: userId });
+    const existingAccounts = await transaction.select({ code: chartAccounts.code }).from(chartAccounts).where(eq(chartAccounts.companyId, companyId));
+    const existingAccountCodes = new Set(existingAccounts.map(account => account.code));
+    const missingAccounts = SYSTEM_ACCOUNT_BASELINE.filter(account => !existingAccountCodes.has(account.code));
+    if (missingAccounts.length > 0) {
+      await transaction.insert(chartAccounts).values(missingAccounts.map(account => ({ id: nanoid(18), companyId, ...account, isPostable: true, isActive: true, createdBy: userId })));
     }
 
     const membershipId = nanoid(18);
@@ -155,6 +171,22 @@ async function ensureBootstrapAuthorization(userId: number): Promise<void> {
       subjectId: membershipId,
       metadata: { branchId, roleId },
     });
+  });
+}
+
+async function ensureBaselineAccounting(companyId: string, branchId: string | null, userId: number): Promise<void> {
+  if (!branchId) return;
+  const database = await requireDatabase();
+  await database.transaction(async transaction => {
+    const [settings] = await transaction.select().from(companySettings).where(eq(companySettings.companyId, companyId)).limit(1);
+    if (!settings) await transaction.insert(companySettings).values({ companyId, updatedBy: userId });
+    const existingAccounts = await transaction.select({ code: chartAccounts.code }).from(chartAccounts).where(eq(chartAccounts.companyId, companyId));
+    const existingCodes = new Set(existingAccounts.map(account => account.code));
+    const missing = SYSTEM_ACCOUNT_BASELINE.filter(account => !existingCodes.has(account.code));
+    if (missing.length > 0) {
+      await transaction.insert(chartAccounts).values(missing.map(account => ({ id: nanoid(18), companyId, ...account, isPostable: true, isActive: true, createdBy: userId })));
+      await transaction.insert(auditEvents).values({ id: nanoid(18), companyId, branchId, actorUserId: userId, action: "accounting.baseline.ensured", subjectType: "chart_account", subjectId: "baseline", metadata: { accountCodes: missing.map(account => account.code) } });
+    }
   });
 }
 

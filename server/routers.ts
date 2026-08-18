@@ -1,6 +1,6 @@
 import { COOKIE_NAME } from "@shared/const";
 import { getAuthorizationContext, requirePermission } from "./authorization";
-import { createCategory, createCustomer, createExchangeRate, createProduct, listCatalog, listCustomers, listExchangeRates } from "./db";
+import { createCategory, createCustomer, createExchangeRate, createProduct, getTaxSettings, listCatalog, listCustomers, listExchangeRates, updateTaxSettings } from "./db";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { protectedProcedure, publicProcedure, router } from "./_core/trpc";
@@ -9,6 +9,7 @@ import { createManagedRole, createPermissionOverride, getMembershipManagementDat
 import { membershipRolesUpdateSchema, permissionOverrideCreateSchema, roleCreateSchema, rolePermissionsUpdateSchema } from "./accessContracts";
 import { categoryCreateSchema, productCreateSchema } from "./catalogContracts";
 import { exchangeRateCreateSchema } from "./exchangeRateContracts";
+import { taxSettingsUpdateSchema } from "./taxSettingsContracts";
 
 export const appRouter = router({
   system: systemRouter,
@@ -58,6 +59,10 @@ export const appRouter = router({
   fx: router({
     listRates: protectedProcedure.query(async ({ ctx }) => listExchangeRates(await requirePermission(ctx.user.id, "fx.rates.override"))),
     createRate: protectedProcedure.input(exchangeRateCreateSchema).mutation(async ({ ctx, input }) => createExchangeRate(input, ctx.user.id, await requirePermission(ctx.user.id, "fx.rates.override"))),
+  }),
+  accounting: router({
+    taxSettings: protectedProcedure.query(async ({ ctx }) => getTaxSettings(await requirePermission(ctx.user.id, "accounting.tax.manage"))),
+    updateTaxSettings: protectedProcedure.input(taxSettingsUpdateSchema).mutation(async ({ ctx, input }) => updateTaxSettings(input, ctx.user.id, await requirePermission(ctx.user.id, "accounting.tax.manage"))),
   }),
 });
 
