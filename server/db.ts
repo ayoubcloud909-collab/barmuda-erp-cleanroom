@@ -1,10 +1,11 @@
 import { and, desc, eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { nanoid } from "nanoid";
-import { auditEvents, customerAccounts, customers, InsertUser, users } from "../drizzle/schema";
+import { auditEvents, customerAccounts, customers, InsertUser, serviceCategories, serviceProducts, users } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import type { AuthorizationContext } from "./authorization";
 import type { CustomerCreateInput } from "./customerContracts";
+import type { CategoryCreateInput, ProductCreateInput } from "./catalogContracts";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 
@@ -132,4 +133,33 @@ export async function createCustomer(input: CustomerCreateInput, actorUserId: nu
 
   const [createdCustomer] = await database.select().from(customers).where(eq(customers.id, customerId)).limit(1);
   return createdCustomer;
+}
+
+export async function listCatalog(context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const categories = await database.select().from(serviceCategories).where(and(eq(serviceCategories.companyId, context.companyId), eq(serviceCategories.isActive, true))).orderBy(serviceCategories.name);
+  const products = await database.select({ id: serviceProducts.id, categoryId: serviceProducts.categoryId, name: serviceProducts.name, sku: serviceProducts.sku, costCurrency: serviceProducts.costCurrency, costPrice: serviceProducts.costPrice, sellPriceLyd: serviceProducts.sellPriceLyd, minSellPriceLyd: serviceProducts.minSellPriceLyd, isActive: serviceProducts.isActive }).from(serviceProducts).where(and(eq(serviceProducts.companyId, context.companyId), eq(serviceProducts.isActive, true))).orderBy(serviceProducts.name);
+  return { categories, products };
+}
+
+export async function createCategory(input: CategoryCreateInput, actorUserId: number, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const id = nanoid(18);
+  await database.transaction(async transaction => {
+    await transaction.insert(serviceCategories).values({ id, companyId: context.companyId, branchId: context.branchId, name: input.name, code: input.code, isActive: true });
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "catalog.category.created", subjectType: "service_category", subjectId: id, metadata: { code: input.code } });
+  });
+  return { id };
+}
+
+export async function createProduct(input: ProductCreateInput, actorUserId: number, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const [category] = await database.select({ id: serviceCategories.id }).from(serviceCategories).where(and(eq(serviceCategories.id, input.categoryId), eq(serviceCategories.companyId, context.companyId), eq(serviceCategories.isActive, true))).limit(1);
+  if (!category) throw new Error("تصنيف المنتج غير موجود في المؤسسة النشطة.");
+  const id = nanoid(18);
+  await database.transaction(async transaction => {
+    await transaction.insert(serviceProducts).values({ id, companyId: context.companyId, branchId: context.branchId, categoryId: category.id, name: input.name, sku: input.sku, costCurrency: input.costCurrency, costPrice: input.costPrice, sellPriceLyd: input.sellPriceLyd, minSellPriceLyd: input.minSellPriceLyd, createdBy: actorUserId });
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "catalog.product.created", subjectType: "service_product", subjectId: id, metadata: { sku: input.sku, costCurrency: input.costCurrency } });
+  });
+  return { id };
 }

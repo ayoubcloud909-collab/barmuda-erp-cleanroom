@@ -1,12 +1,13 @@
 import { COOKIE_NAME } from "@shared/const";
 import { getAuthorizationContext, requirePermission } from "./authorization";
-import { createCustomer, listCustomers } from "./db";
+import { createCategory, createCustomer, createProduct, listCatalog, listCustomers } from "./db";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { protectedProcedure, publicProcedure, router } from "./_core/trpc";
 import { customerCreateSchema } from "./customerContracts";
 import { createManagedRole, createPermissionOverride, getMembershipManagementData, getRoleManagementData, updateManagedRolePermissions, updateMembershipRoles } from "./authorization";
 import { membershipRolesUpdateSchema, permissionOverrideCreateSchema, roleCreateSchema, rolePermissionsUpdateSchema } from "./accessContracts";
+import { categoryCreateSchema, productCreateSchema } from "./catalogContracts";
 
 export const appRouter = router({
   system: systemRouter,
@@ -47,6 +48,11 @@ export const appRouter = router({
       const context = await requirePermission(ctx.user.id, "customers.manage");
       return createCustomer(input, ctx.user.id, context);
     }),
+  }),
+  catalog: router({
+    list: protectedProcedure.query(async ({ ctx }) => listCatalog(await requirePermission(ctx.user.id, "catalog.products.view"))),
+    createCategory: protectedProcedure.input(categoryCreateSchema).mutation(async ({ ctx, input }) => createCategory(input, ctx.user.id, await requirePermission(ctx.user.id, "catalog.products.manage"))),
+    createProduct: protectedProcedure.input(productCreateSchema).mutation(async ({ ctx, input }) => createProduct(input, ctx.user.id, await requirePermission(ctx.user.id, "catalog.products.manage"))),
   }),
 });
 
