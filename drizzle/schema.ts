@@ -34,6 +34,15 @@ export const companies = mysqlTable("companies", {
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 });
 
+/** Company-level controls for invoice cancellation and post-shift governance. */
+export const companySettings = mysqlTable("company_settings", {
+  companyId: varchar("companyId", { length: 24 }).primaryKey().references(() => companies.id),
+  enableStrictShiftLock: boolean("enableStrictShiftLock").default(false).notNull(),
+  requireCancelReason: boolean("requireCancelReason").default(false).notNull(),
+  updatedBy: int("updatedBy").references(() => users.id),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
 /** Operational subdivision inside one company. */
 export const branches = mysqlTable(
   "branches",
@@ -253,7 +262,7 @@ export const invoices = mysqlTable(
     shiftId: varchar("shiftId", { length: 24 }),
     customerId: varchar("customerId", { length: 24 }).references(() => customers.id),
     invoiceNumber: varchar("invoiceNumber", { length: 64 }).notNull(),
-    status: mysqlEnum("status", ["draft", "pending_payment", "posted", "voided"]).default("draft").notNull(),
+    status: mysqlEnum("status", ["draft", "pending_payment", "posted", "modifying", "cancelled"]).default("draft").notNull(),
     totalBeforeDiscountLyd: decimal("totalBeforeDiscountLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
     totalDiscountLyd: decimal("totalDiscountLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
     totalLyd: decimal("totalLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
@@ -265,12 +274,32 @@ export const invoices = mysqlTable(
     dueDate: timestamp("dueDate"),
     creditTermsDays: int("creditTermsDays").default(30).notNull(),
     postedAt: timestamp("postedAt"),
-    voidedAt: timestamp("voidedAt"),
+    cancelledAt: timestamp("cancelledAt"),
+    reopenedAt: timestamp("reopenedAt"),
+    reopenedBy: int("reopenedBy").references(() => users.id),
+    reopenReason: varchar("reopenReason", { length: 500 }),
     createdBy: int("createdBy").notNull().references(() => users.id),
     createdAt: timestamp("createdAt").defaultNow().notNull(),
     updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
   },
   table => [uniqueIndex("invoices_company_number_idx").on(table.companyId, table.invoiceNumber), index("invoices_company_branch_status_idx").on(table.companyId, table.branchId, table.status), index("invoices_customer_idx").on(table.customerId)],
+);
+
+/** Immutable before/after record for each posted-invoice re-open, re-post, or cancellation transition. */
+export const invoiceRevisionEvents = mysqlTable(
+  "invoice_revision_events",
+  {
+    id: varchar("id", { length: 24 }).primaryKey(),
+    invoiceId: varchar("invoiceId", { length: 24 }).notNull().references(() => invoices.id),
+    companyId: varchar("companyId", { length: 24 }).notNull().references(() => companies.id),
+    branchId: varchar("branchId", { length: 24 }).notNull().references(() => branches.id),
+    actorUserId: int("actorUserId").notNull().references(() => users.id),
+    action: mysqlEnum("action", ["reopened", "reposted", "cancelled"]).notNull(),
+    reason: varchar("reason", { length: 500 }),
+    diff: json("diff").notNull(),
+    occurredAt: timestamp("occurredAt").defaultNow().notNull(),
+  },
+  table => [index("invoice_revisions_invoice_idx").on(table.invoiceId), index("invoice_revisions_company_branch_idx").on(table.companyId, table.branchId)],
 );
 
 /** One atomic sequence per company and fiscal year, reserving invoice identifiers inside invoice transactions. */
