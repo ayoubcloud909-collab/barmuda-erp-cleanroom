@@ -12,4 +12,8 @@ describe("invoice revision diff", () => {
     const snapshot = { items: [{ productId: "item-a", quantity: "1.000", appliedUnitPriceLyd: "20.000" }], payments: [{ method: "cash", amountLyd: "20.000" }] };
     expect(buildInvoiceRevisionDiff(snapshot, snapshot)).toEqual({ changedItems: [], changedPayments: [], hasChanges: false });
   });
+  it("keeps a price amendment attached to the same product line", () => {
+    const diff = buildInvoiceRevisionDiff({ items: [{ productId: "item-a", quantity: "1.000", appliedUnitPriceLyd: "20.000" }], payments: [] }, { items: [{ productId: "item-a", quantity: "1.000", appliedUnitPriceLyd: "18.000" }], payments: [] });
+    expect(diff.changedItems).toEqual([{ before: { productId: "item-a", quantity: "1.000", appliedUnitPriceLyd: "20.000" }, after: { productId: "item-a", quantity: "1.000", appliedUnitPriceLyd: "18.000" } }]);
+  });
 });

@@ -4,8 +4,8 @@ export type RevisionPayment = { method: string; amountLyd: string; referenceNo?:
 function keyed<T>(items: T[], key: (item: T) => string): Map<string, T> { return new Map(items.map(item => [key(item), item] as [string, T])); }
 
 export function buildInvoiceRevisionDiff(before: { items: RevisionItem[]; payments: RevisionPayment[] }, after: { items: RevisionItem[]; payments: RevisionPayment[] }) {
-  const beforeItems = keyed(before.items, item => `${item.productId}:${item.appliedUnitPriceLyd}`);
-  const afterItems = keyed(after.items, item => `${item.productId}:${item.appliedUnitPriceLyd}`);
+  const beforeItems = keyed(before.items, item => item.productId);
+  const afterItems = keyed(after.items, item => item.productId);
   const beforePayments = keyed(before.payments, payment => `${payment.method}:${payment.referenceNo ?? ""}`);
   const afterPayments = keyed(after.payments, payment => `${payment.method}:${payment.referenceNo ?? ""}`);
   const itemKeys = Array.from(new Set([...Array.from(beforeItems.keys()), ...Array.from(afterItems.keys())]));
