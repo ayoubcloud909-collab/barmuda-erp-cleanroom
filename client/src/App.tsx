@@ -6,6 +6,7 @@ import { ThemeProvider } from "./contexts/ThemeContext";
 import DashboardHome from "./pages/DashboardHome";
 import CustomersWorkspace from "./pages/CustomersWorkspace";
 import CatalogWorkspace from "./pages/CatalogWorkspace";
+import PosWorkspace from "./pages/PosWorkspace";
 import AccessRolesWorkspace from "./pages/AccessRolesWorkspace";
 import ErpModulePlaceholder from "./pages/ErpModulePlaceholder";
 import NotFound from "./pages/NotFound";
@@ -21,7 +22,7 @@ function Router() {
     <DashboardLayout>
       <Switch>
         <Route path="/" component={DashboardHome} />
-        <Route path="/sales">{() => <ModuleRoute path="/sales" />}</Route>
+        <Route path="/sales" component={PosWorkspace} />
         <Route path="/catalog" component={CatalogWorkspace} />
         <Route path="/customers" component={CustomersWorkspace} />
         <Route path="/treasury">{() => <ModuleRoute path="/treasury" />}</Route>

@@ -1,6 +1,6 @@
 import { COOKIE_NAME } from "@shared/const";
 import { getAuthorizationContext, requirePermission } from "./authorization";
-import { createCategory, createCustomer, createExchangeRate, createProduct, getTaxSettings, listCatalog, listCustomers, listExchangeRates, updateTaxSettings } from "./db";
+import { createCategory, createCustomer, createExchangeRate, createProduct, getCompanyBranding, getTaxSettings, listCatalog, listCustomers, listExchangeRates, updateCompanyBranding, updateTaxSettings } from "./db";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { protectedProcedure, publicProcedure, router } from "./_core/trpc";
@@ -10,6 +10,7 @@ import { membershipRolesUpdateSchema, permissionOverrideCreateSchema, roleCreate
 import { categoryCreateSchema, productCreateSchema } from "./catalogContracts";
 import { exchangeRateCreateSchema } from "./exchangeRateContracts";
 import { taxSettingsUpdateSchema } from "./taxSettingsContracts";
+import { companyBrandingUpdateSchema } from "./companyBrandingContracts";
 
 export const appRouter = router({
   system: systemRouter,
@@ -63,6 +64,10 @@ export const appRouter = router({
   accounting: router({
     taxSettings: protectedProcedure.query(async ({ ctx }) => getTaxSettings(await requirePermission(ctx.user.id, "accounting.tax.manage"))),
     updateTaxSettings: protectedProcedure.input(taxSettingsUpdateSchema).mutation(async ({ ctx, input }) => updateTaxSettings(input, ctx.user.id, await requirePermission(ctx.user.id, "accounting.tax.manage"))),
+  }),
+  settings: router({
+    branding: protectedProcedure.query(async ({ ctx }) => getCompanyBranding(await requirePermission(ctx.user.id, "settings.branding.manage"))),
+    updateBranding: protectedProcedure.input(companyBrandingUpdateSchema).mutation(async ({ ctx, input }) => updateCompanyBranding(input, ctx.user.id, await requirePermission(ctx.user.id, "settings.branding.manage"))),
   }),
 });
 

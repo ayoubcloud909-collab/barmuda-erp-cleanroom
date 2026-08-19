@@ -8,6 +8,7 @@ import type { CustomerCreateInput } from "./customerContracts";
 import type { CategoryCreateInput, ProductCreateInput } from "./catalogContracts";
 import type { ExchangeRateCreateInput } from "./exchangeRateContracts";
 import type { TaxSettingsUpdateInput } from "./taxSettingsContracts";
+import type { CompanyBrandingUpdateInput } from "./companyBrandingContracts";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 
@@ -196,4 +197,21 @@ export async function updateTaxSettings(input: TaxSettingsUpdateInput, actorUser
     await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "tax_settings_updated", subjectType: "company_settings", subjectId: context.companyId, metadata: { before: previous ? { enableTax: previous.enableTax, defaultTaxRate: previous.defaultTaxRate, taxNumber: previous.taxNumber } : null, after: { enableTax: input.enableTax, defaultTaxRate: input.defaultTaxRate, taxNumber: input.taxNumber ?? null }, reason: input.reason } });
   });
   return getTaxSettings(context);
+}
+
+export async function getCompanyBranding(context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const [settings] = await database.select().from(companySettings).where(eq(companySettings.companyId, context.companyId)).limit(1);
+  return settings ?? { companyId: context.companyId, logoUrl: null, headerTitle: null, phonePrimary: null, phoneSecondary: null, addressLine: null, returnPolicy: null, footerNote: null, socialLinks: {}, partnerBrands: [] };
+}
+
+export async function updateCompanyBranding(input: CompanyBrandingUpdateInput, actorUserId: number, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const [previous] = await database.select().from(companySettings).where(eq(companySettings.companyId, context.companyId)).limit(1);
+  const next = { logoUrl: input.logoUrl || null, headerTitle: input.headerTitle || null, phonePrimary: input.phonePrimary || null, phoneSecondary: input.phoneSecondary || null, addressLine: input.addressLine || null, returnPolicy: input.returnPolicy || null, footerNote: input.footerNote || null, socialLinks: input.socialLinks, partnerBrands: input.partnerBrands };
+  await database.transaction(async transaction => {
+    await transaction.insert(companySettings).values({ companyId: context.companyId, ...next, updatedBy: actorUserId }).onDuplicateKeyUpdate({ set: { ...next, updatedBy: actorUserId } });
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "company_branding_updated", subjectType: "company_settings", subjectId: context.companyId, metadata: { before: previous ? { logoUrl: previous.logoUrl, headerTitle: previous.headerTitle, socialLinks: previous.socialLinks, partnerBrands: previous.partnerBrands } : null, after: next, reason: input.reason } });
+  });
+  return getCompanyBranding(context);
 }

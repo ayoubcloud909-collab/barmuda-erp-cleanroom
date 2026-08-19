@@ -37,6 +37,7 @@ export const PERMISSION_CATALOG = [
   { code: "treasury.adjust", module: "treasury", displayName: "تسوية خزينة", sensitivity: "critical" },
   { code: "fx.rates.override", module: "fx", displayName: "تجاوز سعر صرف", sensitivity: "critical" },
   { code: "accounting.tax.manage", module: "accounting", displayName: "إدارة إعدادات الضريبة", sensitivity: "critical" },
+  { code: "settings.branding.manage", module: "settings", displayName: "إدارة هوية المؤسسة والإيصالات", sensitivity: "elevated" },
   { code: "reports.daily.view", module: "reports", displayName: "استعراض التقرير اليومي", sensitivity: "standard" },
   { code: "access.roles.manage", module: "access", displayName: "إدارة الأدوار", sensitivity: "critical" },
   { code: "access.overrides.manage", module: "access", displayName: "إدارة الاستثناءات", sensitivity: "critical" },
@@ -83,19 +84,29 @@ async function requireDatabase() {
   return database;
 }
 
+async function ensurePermissionCatalog(): Promise<void> {
+  const database = await requireDatabase();
+  for (const permission of PERMISSION_CATALOG) {
+    const [existing] = await database.select({ id: permissions.id }).from(permissions).where(eq(permissions.code, permission.code)).limit(1);
+    if (!existing) await database.insert(permissions).values({ id: nanoid(18), code: permission.code, module: permission.module, displayName: permission.displayName, sensitivity: permission.sensitivity });
+  }
+}
+
 /**
  * Creates the one V1 company and branch only for the platform owner, then assigns a normal database role.
  * Future business decisions never inspect that role name; they inspect the mapped permissions.
  */
 async function ensureBootstrapAuthorization(userId: number): Promise<void> {
   const database = await requireDatabase();
+  await ensurePermissionCatalog();
   const [existingMembership] = await database
-    .select({ id: companyMemberships.id, companyId: companyMemberships.companyId, defaultBranchId: companyMemberships.defaultBranchId })
+    .select({ id: companyMemberships.id, companyId: companyMemberships.companyId, defaultBranchId: companyMemberships.defaultBranchId, isOwner: companyMemberships.isOwner })
     .from(companyMemberships)
     .where(eq(companyMemberships.userId, userId))
     .limit(1);
   if (existingMembership) {
     await ensureBaselineAccounting(existingMembership.companyId, existingMembership.defaultBranchId, userId);
+    if (existingMembership.isOwner) await ensureOwnerRoleAssignment(existingMembership.id, existingMembership.companyId, existingMembership.defaultBranchId, userId);
     return;
   }
 
@@ -187,6 +198,27 @@ async function ensureBaselineAccounting(companyId: string, branchId: string | nu
       await transaction.insert(chartAccounts).values(missing.map(account => ({ id: nanoid(18), companyId, ...account, isPostable: true, isActive: true, createdBy: userId })));
       await transaction.insert(auditEvents).values({ id: nanoid(18), companyId, branchId, actorUserId: userId, action: "accounting.baseline.ensured", subjectType: "chart_account", subjectId: "baseline", metadata: { accountCodes: missing.map(account => account.code) } });
     }
+  });
+}
+
+async function ensureOwnerRoleAssignment(membershipId: string, companyId: string, branchId: string | null, userId: number): Promise<void> {
+  if (!branchId) return;
+  const database = await requireDatabase();
+  await database.transaction(async transaction => {
+    let [ownerRole] = await transaction.select().from(roles).where(and(eq(roles.companyId, companyId), eq(roles.displayName, "مالك المؤسسة"))).limit(1);
+    if (!ownerRole) {
+      const id = nanoid(18);
+      await transaction.insert(roles).values({ id, companyId, displayName: "مالك المؤسسة", description: "دور تمهيدي يملك جميع الصلاحيات النظامية عند إنشاء المؤسسة.", createdBy: userId });
+      [ownerRole] = await transaction.select().from(roles).where(eq(roles.id, id)).limit(1);
+    }
+    if (!ownerRole) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "تعذر تهيئة دور مالك المؤسسة." });
+    const activePermissions = await transaction.select({ id: permissions.id }).from(permissions).where(eq(permissions.status, "active"));
+    const currentPermissions = await transaction.select({ permissionId: rolePermissions.permissionId }).from(rolePermissions).where(eq(rolePermissions.roleId, ownerRole.id));
+    const currentIds = new Set(currentPermissions.map(item => item.permissionId));
+    const missingPermissions = activePermissions.filter(item => !currentIds.has(item.id));
+    if (missingPermissions.length) await transaction.insert(rolePermissions).values(missingPermissions.map(item => ({ roleId: ownerRole.id, permissionId: item.id })));
+    const [assignment] = await transaction.select({ id: membershipRoles.id }).from(membershipRoles).where(and(eq(membershipRoles.membershipId, membershipId), eq(membershipRoles.roleId, ownerRole.id))).limit(1);
+    if (!assignment) await transaction.insert(membershipRoles).values({ id: nanoid(18), membershipId, roleId: ownerRole.id, branchId });
   });
 }
 
