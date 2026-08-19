@@ -21,3 +21,10 @@ export const posInvoicePostSchema = z.object({
 });
 
 export type PosInvoicePostInput = z.infer<typeof posInvoicePostSchema>;
+
+export const posInvoiceRepostSchema = posInvoicePostSchema.extend({
+  invoiceId: z.string().trim().min(8).max(24),
+  approvedCashSettlement: z.boolean().default(false),
+});
+
+export type PosInvoiceRepostInput = z.infer<typeof posInvoiceRepostSchema>;
