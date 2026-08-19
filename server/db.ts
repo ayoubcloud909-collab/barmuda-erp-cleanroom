@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { nanoid } from "nanoid";
-import { auditEvents, chartAccounts, companySettings, customerAccounts, customers, exchangeRates, InsertUser, invoicePayments, invoices, journalEntries, journalLines, posCashMoves, serviceCategories, serviceProducts, shifts, treasuries, users } from "../drizzle/schema";
+import { auditEvents, chartAccounts, companySettings, customerAccounts, customers, exchangeRates, InsertUser, invoiceItems, invoicePayments, invoiceSequences, invoices, journalEntries, journalLines, posCashMoves, serviceCategories, serviceProducts, shifts, treasuries, users } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import type { AuthorizationContext } from "./authorization";
 import type { CustomerCreateInput } from "./customerContracts";
@@ -13,6 +13,12 @@ import type { CashMoveCreateInput, ShiftCloseInput, ShiftOpenInput, TreasuryCrea
 import { assertCanOpenShift, reconcileShiftCash } from "./shiftReconciliationRules";
 import { calculateCashSweep } from "./cashSweepRules";
 import { validateBalancedJournal } from "./journalRules";
+import type { PosInvoicePostInput } from "./posContracts";
+import { buildPostableInvoice } from "./invoicePostingRules";
+import { calculateCreditDueDate, formatInvoiceNumber } from "./invoiceNumbering";
+import { assertCashPaymentShift } from "./cashShiftRules";
+import { lydToMillis, millisToLyd, validateSplitPayment } from "./posRules";
+import { shouldProvisionTaxPayableAccount, TAX_PAYABLE_ACCOUNT } from "./taxGovernanceRules";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 
@@ -198,9 +204,17 @@ export async function updateTaxSettings(input: TaxSettingsUpdateInput, actorUser
   const [previous] = await database.select().from(companySettings).where(eq(companySettings.companyId, context.companyId)).limit(1);
   await database.transaction(async transaction => {
     await transaction.insert(companySettings).values({ companyId: context.companyId, enableTax: input.enableTax, defaultTaxRate: input.defaultTaxRate, taxNumber: input.taxNumber ?? null, updatedBy: actorUserId }).onDuplicateKeyUpdate({ set: { enableTax: input.enableTax, defaultTaxRate: input.defaultTaxRate, taxNumber: input.taxNumber ?? null, updatedBy: actorUserId } });
+    const [taxPayable] = await transaction.select({ code: chartAccounts.code }).from(chartAccounts).where(and(eq(chartAccounts.companyId, context.companyId), eq(chartAccounts.code, TAX_PAYABLE_ACCOUNT.code))).limit(1);
+    if (shouldProvisionTaxPayableAccount(input.enableTax, taxPayable?.code)) await transaction.insert(chartAccounts).values({ id: nanoid(18), companyId: context.companyId, ...TAX_PAYABLE_ACCOUNT, isPostable: true, isActive: true, createdBy: actorUserId });
+    if (input.enableTax && taxPayable?.code === TAX_PAYABLE_ACCOUNT.code) await transaction.update(chartAccounts).set({ isActive: true }).where(and(eq(chartAccounts.companyId, context.companyId), eq(chartAccounts.code, TAX_PAYABLE_ACCOUNT.code)));
     await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "tax_settings_updated", subjectType: "company_settings", subjectId: context.companyId, metadata: { before: previous ? { enableTax: previous.enableTax, defaultTaxRate: previous.defaultTaxRate, taxNumber: previous.taxNumber } : null, after: { enableTax: input.enableTax, defaultTaxRate: input.defaultTaxRate, taxNumber: input.taxNumber ?? null }, reason: input.reason } });
   });
   return getTaxSettings(context);
+}
+
+export async function listTaxSettingsAudit(context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  return database.select({ id: auditEvents.id, actorName: users.name, metadata: auditEvents.metadata, occurredAt: auditEvents.occurredAt }).from(auditEvents).innerJoin(users, eq(auditEvents.actorUserId, users.id)).where(and(eq(auditEvents.companyId, context.companyId), eq(auditEvents.branchId, context.branchId), eq(auditEvents.action, "tax_settings_updated"))).orderBy(desc(auditEvents.occurredAt));
 }
 
 export async function getCompanyBranding(context: AuthorizationContext) {
@@ -315,4 +329,61 @@ export async function closeShift(input: ShiftCloseInput, actorUserId: number, co
     await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "treasury.shift.closed", subjectType: "shift", subjectId: shift.id, metadata: { totals, reconciliation, sweep, varianceReasonCategory: input.varianceReasonCategory ?? null, varianceNotes: input.varianceNotes ?? null, mainVaultId: mainVault?.id ?? null } });
   });
   return { shiftId: shift.id, reconciliation, sweep };
+}
+
+export async function postPosInvoice(input: PosInvoicePostInput, actorUserId: number, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const now = new Date();
+  const [customer] = input.customerId ? await database.select().from(customers).where(and(eq(customers.id, input.customerId), eq(customers.companyId, context.companyId), eq(customers.branchId, context.branchId), eq(customers.status, "active"))).limit(1) : [];
+  if (input.customerId && !customer) throw new Error("العميل المحدد غير متاح ضمن الفرع النشط.");
+  const productIds = Array.from(new Set(input.items.map(item => item.productId)));
+  const products = await database.select().from(serviceProducts).where(and(eq(serviceProducts.companyId, context.companyId), eq(serviceProducts.isActive, true), inArray(serviceProducts.id, productIds)));
+  if (products.length !== productIds.length) throw new Error("أحد منتجات الفاتورة غير متاح ضمن كتالوج المؤسسة.");
+  const [settings] = await database.select().from(companySettings).where(eq(companySettings.companyId, context.companyId)).limit(1);
+  const needsUsdRate = products.some(product => product.costCurrency === "USD");
+  const [latestRate] = needsUsdRate ? await database.select().from(exchangeRates).where(eq(exchangeRates.companyId, context.companyId)).orderBy(desc(exchangeRates.effectiveAt)).limit(1) : [];
+  if (needsUsdRate && !latestRate) throw new Error("اعتماد فاتورة تضم تكلفة بالدولار يتطلب سعر صرف يدوي فعالاً.");
+  const canOverridePrice = context.permissions.includes("pos.price.override");
+  const hasDiscount = input.items.some(item => {
+    const product = products.find(candidate => candidate.id === item.productId);
+    return Boolean(product && item.appliedUnitPriceLyd && item.appliedUnitPriceLyd !== product.sellPriceLyd);
+  });
+  if (hasDiscount && !context.permissions.includes("pos.discount.apply")) throw new Error("تعديل سعر البيع يتطلب صلاحية تطبيق الخصم.");
+  const exchangeRateLyd = latestRate?.sellRateLyd ?? "1.000000";
+  const posting = buildPostableInvoice({ products, lines: input.items, exchangeRateLyd, taxEnabled: settings?.enableTax ?? false, taxRatePercent: settings?.defaultTaxRate ?? "0.00", canOverridePrice });
+  const creditMillis = input.payments.filter(payment => payment.method === "credit_debt").reduce((sum, payment) => sum + lydToMillis(payment.amountLyd), 0);
+  const creditAvailableLyd = customer ? millisToLyd(Math.max(0, lydToMillis(customer.creditLimitLyd) - lydToMillis(customer.creditOutstandingLyd))) : "0.000";
+  const dueDate = creditMillis > 0 ? calculateCreditDueDate(now) : undefined;
+  validateSplitPayment(posting.totalWithTaxLyd, input.payments.map(payment => ({ method: payment.method, amountLyd: payment.amountLyd, referenceNo: payment.referenceNo, creditDueAt: payment.method === "credit_debt" ? dueDate : undefined })), { hasRegisteredCustomer: Boolean(customer), creditAvailableLyd, hasCreditOverride: context.permissions.includes("customers.credit.override"), creditOverrideReason: context.permissions.includes("customers.credit.override") ? "صلاحية تجاوز ائتماني" : undefined });
+  const cashMillis = input.payments.filter(payment => payment.method === "cash").reduce((sum, payment) => sum + lydToMillis(payment.amountLyd), 0);
+  const [cashShift] = await database.select({ id: shifts.id, status: shifts.status, treasuryId: shifts.treasuryId }).from(shifts).where(and(eq(shifts.companyId, context.companyId), eq(shifts.branchId, context.branchId), eq(shifts.cashierUserId, actorUserId), eq(shifts.status, "open"))).limit(1);
+  assertCashPaymentShift({ cashAmountLyd: millisToLyd(cashMillis), shift: cashShift ?? null });
+  if (cashMillis > 0 && !cashShift?.treasuryId) throw new Error("الدفع النقدي يتطلب خزينة درج كاشير محددة.");
+  const fiscalYear = now.getUTCFullYear();
+  const invoiceId = nanoid(18);
+  return database.transaction(async transaction => {
+    await transaction.execute(sql`INSERT INTO invoice_sequences (companyId, fiscalYear, lastNumber) VALUES (${context.companyId}, ${fiscalYear}, 1) ON DUPLICATE KEY UPDATE lastNumber = lastNumber + 1`);
+    const [sequence] = await transaction.select().from(invoiceSequences).where(and(eq(invoiceSequences.companyId, context.companyId), eq(invoiceSequences.fiscalYear, fiscalYear))).limit(1).for("update");
+    if (!sequence) throw new Error("تعذر حجز تسلسل الفاتورة.");
+    const invoiceNumber = formatInvoiceNumber(fiscalYear, sequence.lastNumber);
+    await transaction.insert(invoices).values({ id: invoiceId, companyId: context.companyId, branchId: context.branchId, shiftId: cashMillis > 0 ? cashShift!.id : null, customerId: customer?.id ?? null, invoiceNumber, status: "posted", totalBeforeDiscountLyd: posting.totalBeforeDiscountLyd, totalDiscountLyd: posting.totalDiscountLyd, totalLyd: posting.totalWithTaxLyd, totalCostLyd: posting.totalCostLyd, totalPaidLyd: posting.totalWithTaxLyd, totalCreditLyd: millisToLyd(creditMillis), taxEnabledSnapshot: posting.taxEnabledSnapshot, taxRateSnapshot: posting.taxRateSnapshot, taxAmountLyd: posting.taxAmountLyd, exchangeRateLyd, dueDate: dueDate ?? null, postedAt: now, createdBy: actorUserId });
+    await transaction.insert(invoiceItems).values(posting.items.map(item => ({ id: nanoid(18), invoiceId, productId: item.product.id, productNameSnapshot: item.product.name, skuSnapshot: item.product.sku, quantity: item.line.quantity, costCurrencySnapshot: item.product.costCurrency, unitCostSourceSnapshot: item.product.costPrice, unitCostUsd: item.snapshot.unitCostUsd, costExchangeRateLyd: item.snapshot.exchangeRateLyd, unitCostLyd: item.snapshot.unitCostLyd, standardUnitPriceLyd: item.product.sellPriceLyd, minUnitPriceLyd: item.product.minSellPriceLyd, appliedUnitPriceLyd: item.appliedUnitPriceLyd, discountLyd: item.price.discountLyd, lineTotalLyd: item.price.lineTotalLyd, pricingOverrideReason: item.line.priceOverrideReason ?? null, pricingOverrideBy: item.line.priceOverrideReason ? actorUserId : null })));
+    await transaction.insert(invoicePayments).values(input.payments.map(payment => ({ id: nanoid(18), invoiceId, companyId: context.companyId, branchId: context.branchId, paymentMethod: payment.method, amountLyd: payment.amountLyd, treasuryId: payment.method === "cash" ? cashShift!.treasuryId : null, referenceNo: payment.referenceNo ?? null, creditDueAt: payment.method === "credit_debt" ? dueDate : null, createdBy: actorUserId })));
+    const accountCodes = ["1102", "1103", "1104", "1201", "2101", "2301", "4001", "5001"];
+    const accounts = await transaction.select({ id: chartAccounts.id, code: chartAccounts.code }).from(chartAccounts).where(and(eq(chartAccounts.companyId, context.companyId), inArray(chartAccounts.code, accountCodes)));
+    const accountByCode = new Map(accounts.map(account => [account.code, account.id]));
+    const accountId = (code: string) => { const id = accountByCode.get(code); if (!id) throw new Error(`الحساب النظامي ${code} غير متاح للمؤسسة.`); return id; };
+    const paymentAccount = { cash: "1102", bank_transfer: "1104", client_wallet: "2101", credit_debt: "1201" } as const;
+    const revenueLines: Array<{ accountCode: string; debitLyd: string; creditLyd: string }> = input.payments.map(payment => ({ accountCode: paymentAccount[payment.method], debitLyd: payment.method === "client_wallet" ? "0.000" : payment.amountLyd, creditLyd: payment.method === "client_wallet" ? payment.amountLyd : "0.000" }));
+    revenueLines.push({ accountCode: "4001", debitLyd: "0.000", creditLyd: posting.totalBeforeTaxLyd });
+    if (posting.taxAmountLyd !== "0.000") revenueLines.push({ accountCode: "2301", debitLyd: "0.000", creditLyd: posting.taxAmountLyd });
+    const cogsLines = [{ accountCode: "5001", debitLyd: posting.totalCostLyd, creditLyd: "0.000" }, { accountCode: "1103", debitLyd: "0.000", creditLyd: posting.totalCostLyd }];
+    validateBalancedJournal(revenueLines);
+    validateBalancedJournal(cogsLines);
+    const writeJournal = async (sourceType: string, description: string, lines: Array<{ accountCode: string; debitLyd: string; creditLyd: string }>) => { const entryId = nanoid(18); await transaction.insert(journalEntries).values({ id: entryId, companyId: context.companyId, branchId: context.branchId, sourceType, sourceId: invoiceId, description, createdBy: actorUserId }); await transaction.insert(journalLines).values(lines.map(line => ({ id: nanoid(18), journalEntryId: entryId, accountId: accountId(line.accountCode), debitLyd: line.debitLyd, creditLyd: line.creditLyd, memo: description }))); };
+    await writeJournal("invoice_revenue", `إيراد الفاتورة ${invoiceNumber}`, revenueLines);
+    await writeJournal("invoice_cogs", `تكلفة الفاتورة ${invoiceNumber}`, cogsLines);
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "pos.invoice.posted", subjectType: "invoice", subjectId: invoiceId, metadata: { invoiceNumber, paymentMethods: input.payments.map(payment => payment.method), totalLyd: posting.totalWithTaxLyd, shiftId: cashMillis > 0 ? cashShift!.id : null, exchangeRateLyd } });
+    return { invoiceId, invoiceNumber, totalLyd: posting.totalWithTaxLyd, payments: input.payments, items: posting.items.map(item => ({ name: item.product.name, quantity: item.line.quantity, lineTotalLyd: item.price.lineTotalLyd })), taxAmountLyd: posting.taxAmountLyd, dueDate: dueDate ?? null };
+  });
 }

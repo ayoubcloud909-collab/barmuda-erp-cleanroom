@@ -1,6 +1,6 @@
 import { COOKIE_NAME } from "@shared/const";
 import { getAuthorizationContext, requirePermission } from "./authorization";
-import { closeShift, createCashMove, createCategory, createCustomer, createExchangeRate, createProduct, createTreasury, getCompanyBranding, getCurrentShift, getTaxSettings, listCatalog, listCustomers, listExchangeRates, listShifts, listTreasuries, openShift, updateCompanyBranding, updateTaxSettings } from "./db";
+import { closeShift, createCashMove, createCategory, createCustomer, createExchangeRate, createProduct, createTreasury, getCompanyBranding, getCurrentShift, getTaxSettings, listCatalog, listCustomers, listExchangeRates, listShifts, listTaxSettingsAudit, listTreasuries, openShift, postPosInvoice, updateCompanyBranding, updateTaxSettings } from "./db";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { protectedProcedure, publicProcedure, router } from "./_core/trpc";
@@ -12,6 +12,7 @@ import { exchangeRateCreateSchema } from "./exchangeRateContracts";
 import { taxSettingsUpdateSchema } from "./taxSettingsContracts";
 import { companyBrandingUpdateSchema } from "./companyBrandingContracts";
 import { cashMoveCreateSchema, shiftCloseSchema, shiftOpenSchema, treasuryCreateSchema } from "./treasuryContracts";
+import { posInvoicePostSchema } from "./posContracts";
 
 export const appRouter = router({
   system: systemRouter,
@@ -58,12 +59,20 @@ export const appRouter = router({
     createCategory: protectedProcedure.input(categoryCreateSchema).mutation(async ({ ctx, input }) => createCategory(input, ctx.user.id, await requirePermission(ctx.user.id, "catalog.products.manage"))),
     createProduct: protectedProcedure.input(productCreateSchema).mutation(async ({ ctx, input }) => createProduct(input, ctx.user.id, await requirePermission(ctx.user.id, "catalog.products.manage"))),
   }),
+  pos: router({
+    branding: protectedProcedure.query(async ({ ctx }) => getCompanyBranding(await requirePermission(ctx.user.id, "pos.invoice.create"))),
+    checkoutConfig: protectedProcedure.query(async ({ ctx }) => getTaxSettings(await requirePermission(ctx.user.id, "pos.invoice.create"))),
+    invoice: router({
+      post: protectedProcedure.input(posInvoicePostSchema).mutation(async ({ ctx, input }) => postPosInvoice(input, ctx.user.id, await requirePermission(ctx.user.id, "pos.invoice.post"))),
+    }),
+  }),
   fx: router({
     listRates: protectedProcedure.query(async ({ ctx }) => listExchangeRates(await requirePermission(ctx.user.id, "fx.rates.override"))),
     createRate: protectedProcedure.input(exchangeRateCreateSchema).mutation(async ({ ctx, input }) => createExchangeRate(input, ctx.user.id, await requirePermission(ctx.user.id, "fx.rates.override"))),
   }),
   accounting: router({
     taxSettings: protectedProcedure.query(async ({ ctx }) => getTaxSettings(await requirePermission(ctx.user.id, "accounting.tax.manage"))),
+    taxSettingsAudit: protectedProcedure.query(async ({ ctx }) => listTaxSettingsAudit(await requirePermission(ctx.user.id, "accounting.tax.manage"))),
     updateTaxSettings: protectedProcedure.input(taxSettingsUpdateSchema).mutation(async ({ ctx, input }) => updateTaxSettings(input, ctx.user.id, await requirePermission(ctx.user.id, "accounting.tax.manage"))),
   }),
   treasury: router({
