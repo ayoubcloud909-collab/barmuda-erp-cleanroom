@@ -186,6 +186,11 @@ export async function listExchangeRates(context: AuthorizationContext) {
   return database.select().from(exchangeRates).where(eq(exchangeRates.companyId, context.companyId)).orderBy(desc(exchangeRates.effectiveAt));
 }
 
+export async function listChartAccounts(context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  return database.select({ id: chartAccounts.id, code: chartAccounts.code, nameAr: chartAccounts.nameAr, category: chartAccounts.category, normalBalance: chartAccounts.normalBalance, isPostable: chartAccounts.isPostable, isActive: chartAccounts.isActive }).from(chartAccounts).where(eq(chartAccounts.companyId, context.companyId)).orderBy(chartAccounts.code);
+}
+
 export async function createExchangeRate(input: ExchangeRateCreateInput, actorUserId: number, context: AuthorizationContext) {
   const database = requireDatabase(await getDb());
   const [previous] = await database.select().from(exchangeRates).where(eq(exchangeRates.companyId, context.companyId)).orderBy(desc(exchangeRates.effectiveAt)).limit(1);

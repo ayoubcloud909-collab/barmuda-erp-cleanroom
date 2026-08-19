@@ -1,6 +1,6 @@
 import { COOKIE_NAME } from "@shared/const";
 import { getAuthorizationContext, requirePermission } from "./authorization";
-import { cancelPostedInvoice, closeShift, createCashMove, createCategory, createCustomer, createExchangeRate, createProduct, createTreasury, getCompanyBranding, getCurrentShift, getInvoiceGovernance, getTaxSettings, listCatalog, listCustomers, listExchangeRates, listRecentInvoices, listShifts, listTaxSettingsAudit, listTreasuries, openShift, postPosInvoice, reopenPostedInvoice, updateCompanyBranding, updateInvoiceGovernance, updateTaxSettings } from "./db";
+import { cancelPostedInvoice, closeShift, createCashMove, createCategory, createCustomer, createExchangeRate, createProduct, createTreasury, getCompanyBranding, getCurrentShift, getInvoiceGovernance, getTaxSettings, listCatalog, listChartAccounts, listCustomers, listExchangeRates, listRecentInvoices, listShifts, listTaxSettingsAudit, listTreasuries, openShift, postPosInvoice, reopenPostedInvoice, updateCompanyBranding, updateInvoiceGovernance, updateTaxSettings } from "./db";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { protectedProcedure, publicProcedure, router } from "./_core/trpc";
@@ -77,6 +77,7 @@ export const appRouter = router({
     createRate: protectedProcedure.input(exchangeRateCreateSchema).mutation(async ({ ctx, input }) => createExchangeRate(input, ctx.user.id, await requirePermission(ctx.user.id, "fx.rates.override"))),
   }),
   accounting: router({
+    chartAccounts: protectedProcedure.query(async ({ ctx }) => listChartAccounts(await requirePermission(ctx.user.id, "accounting.chart.view"))),
     taxSettings: protectedProcedure.query(async ({ ctx }) => getTaxSettings(await requirePermission(ctx.user.id, "accounting.tax.manage"))),
     taxSettingsAudit: protectedProcedure.query(async ({ ctx }) => listTaxSettingsAudit(await requirePermission(ctx.user.id, "accounting.tax.manage"))),
     updateTaxSettings: protectedProcedure.input(taxSettingsUpdateSchema).mutation(async ({ ctx, input }) => updateTaxSettings(input, ctx.user.id, await requirePermission(ctx.user.id, "accounting.tax.manage"))),
