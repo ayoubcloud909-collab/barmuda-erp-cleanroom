@@ -22,6 +22,7 @@ import { assertCashPaymentShift } from "./cashShiftRules";
 import { lydToMillis, millisToLyd, validateSplitPayment } from "./posRules";
 import { shouldProvisionTaxPayableAccount, TAX_PAYABLE_ACCOUNT } from "./taxGovernanceRules";
 import { assertCanCancelInvoice, assertInvoiceTransition, canReopenInvoice, requiresCancelReason } from "./invoiceLifecycleRules";
+import { buildInvoiceJournalLines } from "./invoiceJournalComposition";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 
@@ -394,13 +395,7 @@ export async function postPosInvoice(input: PosInvoicePostInput, actorUserId: nu
     const accounts = await transaction.select({ id: chartAccounts.id, code: chartAccounts.code }).from(chartAccounts).where(and(eq(chartAccounts.companyId, context.companyId), inArray(chartAccounts.code, accountCodes)));
     const accountByCode = new Map(accounts.map(account => [account.code, account.id]));
     const accountId = (code: string) => { const id = accountByCode.get(code); if (!id) throw new Error(`الحساب النظامي ${code} غير متاح للمؤسسة.`); return id; };
-    const paymentAccount = { cash: "1102", bank_transfer: "1104", client_wallet: "2101", credit_debt: "1201" } as const;
-    const revenueLines: Array<{ accountCode: string; debitLyd: string; creditLyd: string }> = input.payments.map(payment => ({ accountCode: paymentAccount[payment.method], debitLyd: payment.method === "client_wallet" ? "0.000" : payment.amountLyd, creditLyd: payment.method === "client_wallet" ? payment.amountLyd : "0.000" }));
-    revenueLines.push({ accountCode: "4001", debitLyd: "0.000", creditLyd: posting.totalBeforeTaxLyd });
-    if (posting.taxAmountLyd !== "0.000") revenueLines.push({ accountCode: "2301", debitLyd: "0.000", creditLyd: posting.taxAmountLyd });
-    const cogsLines = [{ accountCode: "5001", debitLyd: posting.totalCostLyd, creditLyd: "0.000" }, { accountCode: "1103", debitLyd: "0.000", creditLyd: posting.totalCostLyd }];
-    validateBalancedJournal(revenueLines);
-    validateBalancedJournal(cogsLines);
+    const { revenue: revenueLines, cogs: cogsLines } = buildInvoiceJournalLines({ payments: input.payments, totalBeforeTaxLyd: posting.totalBeforeTaxLyd, taxAmountLyd: posting.taxAmountLyd, totalCostLyd: posting.totalCostLyd });
     const writeJournal = async (sourceType: string, description: string, lines: Array<{ accountCode: string; debitLyd: string; creditLyd: string }>) => { const entryId = nanoid(18); await transaction.insert(journalEntries).values({ id: entryId, companyId: context.companyId, branchId: context.branchId, sourceType, sourceId: invoiceId, description, createdBy: actorUserId }); await transaction.insert(journalLines).values(lines.map(line => ({ id: nanoid(18), journalEntryId: entryId, accountId: accountId(line.accountCode), debitLyd: line.debitLyd, creditLyd: line.creditLyd, memo: description }))); };
     await writeJournal("invoice_revenue", `إيراد الفاتورة ${invoiceNumber}`, revenueLines);
     await writeJournal("invoice_cogs", `تكلفة الفاتورة ${invoiceNumber}`, cogsLines);
