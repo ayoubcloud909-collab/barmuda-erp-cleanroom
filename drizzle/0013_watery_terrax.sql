@@ -1,0 +1,1 @@
+ALTER TABLE `chart_accounts` MODIFY COLUMN `category` enum('current_asset','current_liability','equity','revenue','cost_of_sales','expense') NOT NULL;

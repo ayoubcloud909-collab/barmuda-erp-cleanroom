@@ -7,6 +7,7 @@ import DashboardHome from "./pages/DashboardHome";
 import CustomersWorkspace from "./pages/CustomersWorkspace";
 import CatalogWorkspace from "./pages/CatalogWorkspace";
 import PosWorkspace from "./pages/PosWorkspace";
+import TreasuryWorkspace from "./pages/TreasuryWorkspace";
 import AccessRolesWorkspace from "./pages/AccessRolesWorkspace";
 import ErpModulePlaceholder from "./pages/ErpModulePlaceholder";
 import NotFound from "./pages/NotFound";
@@ -25,7 +26,7 @@ function Router() {
         <Route path="/sales" component={PosWorkspace} />
         <Route path="/catalog" component={CatalogWorkspace} />
         <Route path="/customers" component={CustomersWorkspace} />
-        <Route path="/treasury">{() => <ModuleRoute path="/treasury" />}</Route>
+        <Route path="/treasury" component={TreasuryWorkspace} />
         <Route path="/payments">{() => <ModuleRoute path="/payments" />}</Route>
         <Route path="/finance">{() => <ModuleRoute path="/finance" />}</Route>
         <Route path="/operations">{() => <ModuleRoute path="/operations" />}</Route>

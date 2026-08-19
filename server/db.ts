@@ -1,7 +1,7 @@
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { nanoid } from "nanoid";
-import { auditEvents, companySettings, customerAccounts, customers, exchangeRates, InsertUser, serviceCategories, serviceProducts, users } from "../drizzle/schema";
+import { auditEvents, chartAccounts, companySettings, customerAccounts, customers, exchangeRates, InsertUser, invoicePayments, invoices, journalEntries, journalLines, posCashMoves, serviceCategories, serviceProducts, shifts, treasuries, users } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import type { AuthorizationContext } from "./authorization";
 import type { CustomerCreateInput } from "./customerContracts";
@@ -9,6 +9,10 @@ import type { CategoryCreateInput, ProductCreateInput } from "./catalogContracts
 import type { ExchangeRateCreateInput } from "./exchangeRateContracts";
 import type { TaxSettingsUpdateInput } from "./taxSettingsContracts";
 import type { CompanyBrandingUpdateInput } from "./companyBrandingContracts";
+import type { CashMoveCreateInput, ShiftCloseInput, ShiftOpenInput, TreasuryCreateInput } from "./treasuryContracts";
+import { assertCanOpenShift, reconcileShiftCash } from "./shiftReconciliationRules";
+import { calculateCashSweep } from "./cashSweepRules";
+import { validateBalancedJournal } from "./journalRules";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 
@@ -214,4 +218,101 @@ export async function updateCompanyBranding(input: CompanyBrandingUpdateInput, a
     await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "company_branding_updated", subjectType: "company_settings", subjectId: context.companyId, metadata: { before: previous ? { logoUrl: previous.logoUrl, headerTitle: previous.headerTitle, socialLinks: previous.socialLinks, partnerBrands: previous.partnerBrands } : null, after: next, reason: input.reason } });
   });
   return getCompanyBranding(context);
+}
+
+export async function listTreasuries(context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  return database.select().from(treasuries).where(and(eq(treasuries.companyId, context.companyId), eq(treasuries.branchId, context.branchId), eq(treasuries.status, "active"))).orderBy(treasuries.kind, treasuries.displayName);
+}
+
+export async function createTreasury(input: TreasuryCreateInput, actorUserId: number, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const id = nanoid(18);
+  await database.transaction(async transaction => {
+    await transaction.insert(treasuries).values({ id, companyId: context.companyId, branchId: context.branchId, code: input.code, displayName: input.displayName, kind: input.kind, createdBy: actorUserId });
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "treasury.created", subjectType: "treasury", subjectId: id, metadata: { code: input.code, kind: input.kind } });
+  });
+  return { id };
+}
+
+async function getCashShiftTotals(shiftId: string, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const [sales] = await database.select({ amount: sql<string>`coalesce(sum(${invoicePayments.amountLyd}), 0)` }).from(invoicePayments).innerJoin(invoices, eq(invoicePayments.invoiceId, invoices.id)).where(and(eq(invoices.id, invoicePayments.invoiceId), eq(invoices.companyId, context.companyId), eq(invoices.branchId, context.branchId), eq(invoices.shiftId, shiftId), eq(invoices.status, "posted"), eq(invoicePayments.paymentMethod, "cash")));
+  const [moves] = await database.select({ cashIn: sql<string>`coalesce(sum(case when ${posCashMoves.type} = 'cash_in' then ${posCashMoves.amountLyd} else 0 end), 0)`, cashOut: sql<string>`coalesce(sum(case when ${posCashMoves.type} = 'cash_out' then ${posCashMoves.amountLyd} else 0 end), 0)` }).from(posCashMoves).where(and(eq(posCashMoves.companyId, context.companyId), eq(posCashMoves.branchId, context.branchId), eq(posCashMoves.shiftId, shiftId)));
+  return { cashSalesLyd: String(sales?.amount ?? "0.000"), cashRefundsLyd: "0.000", cashInLyd: String(moves?.cashIn ?? "0.000"), cashOutLyd: String(moves?.cashOut ?? "0.000") };
+}
+
+export async function listShifts(context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  return database.select({ id: shifts.id, treasuryId: shifts.treasuryId, treasuryName: treasuries.displayName, cashierUserId: shifts.cashierUserId, status: shifts.status, openedAt: shifts.openedAt, closedAt: shifts.closedAt, openingCashLyd: shifts.openingCashLyd, expectedCashLyd: shifts.expectedCashLyd, closingCountedCashLyd: shifts.closingCountedCashLyd, varianceLyd: shifts.varianceLyd, sweepAmountLyd: shifts.sweepAmountLyd, retainedFloatLyd: shifts.retainedFloatLyd, varianceReasonCategory: shifts.varianceReasonCategory, varianceNotes: shifts.varianceNotes }).from(shifts).innerJoin(treasuries, eq(shifts.treasuryId, treasuries.id)).where(and(eq(shifts.companyId, context.companyId), eq(shifts.branchId, context.branchId))).orderBy(desc(shifts.openedAt));
+}
+
+export async function getCurrentShift(actorUserId: number, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const [shift] = await database.select({ id: shifts.id, treasuryId: shifts.treasuryId, treasuryName: treasuries.displayName, status: shifts.status, openedAt: shifts.openedAt, openingCashLyd: shifts.openingCashLyd }).from(shifts).innerJoin(treasuries, eq(shifts.treasuryId, treasuries.id)).where(and(eq(shifts.companyId, context.companyId), eq(shifts.branchId, context.branchId), eq(shifts.cashierUserId, actorUserId), eq(shifts.status, "open"))).limit(1);
+  if (!shift) return null;
+  const totals = await getCashShiftTotals(shift.id, context);
+  const reconciliation = reconcileShiftCash({ openingCashLyd: shift.openingCashLyd, ...totals, countedCashLyd: "0.000" });
+  return { ...shift, expectedCashLyd: reconciliation.expectedCashLyd };
+}
+
+export async function openShift(input: ShiftOpenInput, actorUserId: number, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const [openShift] = await database.select({ id: shifts.id }).from(shifts).where(and(eq(shifts.companyId, context.companyId), eq(shifts.branchId, context.branchId), eq(shifts.cashierUserId, actorUserId), eq(shifts.status, "open"))).limit(1);
+  assertCanOpenShift(Boolean(openShift), input.openingCashLyd);
+  const [treasury] = await database.select({ id: treasuries.id }).from(treasuries).where(and(eq(treasuries.id, input.treasuryId), eq(treasuries.companyId, context.companyId), eq(treasuries.branchId, context.branchId), eq(treasuries.kind, "cash_drawer"), eq(treasuries.status, "active"))).limit(1);
+  if (!treasury) throw new Error("خزينة درج الكاشير غير متاحة ضمن الفرع النشط.");
+  const id = nanoid(18);
+  await database.transaction(async transaction => {
+    await transaction.insert(shifts).values({ id, companyId: context.companyId, branchId: context.branchId, treasuryId: treasury.id, cashierUserId: actorUserId, openingCashLyd: input.openingCashLyd, expectedCashLyd: input.openingCashLyd });
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "treasury.shift.opened", subjectType: "shift", subjectId: id, metadata: { treasuryId: treasury.id, openingCashLyd: input.openingCashLyd } });
+  });
+  return { id };
+}
+
+export async function createCashMove(input: CashMoveCreateInput, actorUserId: number, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const [shift] = await database.select({ id: shifts.id, status: shifts.status }).from(shifts).where(and(eq(shifts.id, input.shiftId), eq(shifts.companyId, context.companyId), eq(shifts.branchId, context.branchId))).limit(1);
+  if (!shift || shift.status !== "open") throw new Error("لا يمكن تسجيل حركة نقدية إلا على وردية مفتوحة ضمن الفرع النشط.");
+  const id = nanoid(18);
+  await database.transaction(async transaction => {
+    await transaction.insert(posCashMoves).values({ id, companyId: context.companyId, branchId: context.branchId, shiftId: shift.id, userId: actorUserId, type: input.type, amountLyd: input.amountLyd, reasonCategory: input.reasonCategory, notes: input.notes, referenceNo: input.referenceNo ?? null });
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: `treasury.cash.${input.type}`, subjectType: "pos_cash_move", subjectId: id, metadata: { shiftId: shift.id, amountLyd: input.amountLyd, reasonCategory: input.reasonCategory, referenceNo: input.referenceNo ?? null } });
+  });
+  return { id };
+}
+
+export async function closeShift(input: ShiftCloseInput, actorUserId: number, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const [shift] = await database.select().from(shifts).where(and(eq(shifts.id, input.shiftId), eq(shifts.companyId, context.companyId), eq(shifts.branchId, context.branchId))).limit(1);
+  if (!shift || shift.status !== "open") throw new Error("الوردية غير متاحة للإقفال.");
+  const totals = await getCashShiftTotals(shift.id, context);
+  const reconciliation = reconcileShiftCash({ openingCashLyd: shift.openingCashLyd, ...totals, countedCashLyd: input.countedCashLyd });
+  const sweep = calculateCashSweep({ countedCashLyd: input.countedCashLyd, policy: input.sweepPolicy, retainedFloatLyd: input.retainedFloatLyd, customSweepLyd: input.customSweepLyd, varianceLyd: reconciliation.varianceLyd, varianceReason: input.varianceReasonCategory, varianceNotes: input.varianceNotes });
+  const [mainVault] = await database.select({ id: treasuries.id }).from(treasuries).where(and(eq(treasuries.companyId, context.companyId), eq(treasuries.branchId, context.branchId), eq(treasuries.kind, "main_vault"), eq(treasuries.status, "active"))).limit(1);
+  if (sweep.sweepAmountLyd !== "0.000" && !mainVault) throw new Error("إقفال الوردية مع ترحيل نقدي يتطلب خزينة رئيسية نشطة في الفرع.");
+  await database.transaction(async transaction => {
+    const accountRows = await transaction.select({ id: chartAccounts.id, code: chartAccounts.code }).from(chartAccounts).where(and(eq(chartAccounts.companyId, context.companyId), inArray(chartAccounts.code, ["1101", "1102", "4002", "5002"])));
+    const accounts = new Map(accountRows.map(account => [account.code, account.id]));
+    const accountId = (code: string) => {
+      const id = accounts.get(code);
+      if (!id) throw new Error(`الحساب النظامي ${code} غير متاح للمؤسسة.`);
+      return id;
+    };
+    const writeEntry = async (sourceType: string, lines: Array<{ accountCode: string; debitLyd: string; creditLyd: string }>, description: string) => {
+      validateBalancedJournal(lines);
+      const entryId = nanoid(18);
+      await transaction.insert(journalEntries).values({ id: entryId, companyId: context.companyId, branchId: context.branchId, sourceType, sourceId: shift.id, description, createdBy: actorUserId });
+      await transaction.insert(journalLines).values(lines.map(line => ({ id: nanoid(18), journalEntryId: entryId, accountId: accountId(line.accountCode), debitLyd: line.debitLyd, creditLyd: line.creditLyd, memo: description })));
+    };
+    if (reconciliation.varianceLyd !== "0.000") {
+      const negative = reconciliation.varianceLyd.startsWith("-");
+      const amount = negative ? reconciliation.varianceLyd.slice(1) : reconciliation.varianceLyd;
+      await writeEntry("shift_variance", negative ? [{ accountCode: "5002", debitLyd: amount, creditLyd: "0.000" }, { accountCode: "1102", debitLyd: "0.000", creditLyd: amount }] : [{ accountCode: "1102", debitLyd: amount, creditLyd: "0.000" }, { accountCode: "4002", debitLyd: "0.000", creditLyd: amount }], "تسوية فرق نقدي للوردية");
+    }
+    if (sweep.sweepAmountLyd !== "0.000") await writeEntry("shift_cash_sweep", [{ accountCode: "1101", debitLyd: sweep.sweepAmountLyd, creditLyd: "0.000" }, { accountCode: "1102", debitLyd: "0.000", creditLyd: sweep.sweepAmountLyd }], "ترحيل سيولة من درج الكاشير إلى الخزينة الرئيسية");
+    await transaction.update(shifts).set({ status: "closed", closedAt: new Date(), expectedCashLyd: reconciliation.expectedCashLyd, closingCountedCashLyd: reconciliation.countedCashLyd, varianceLyd: reconciliation.varianceLyd, sweepAmountLyd: sweep.sweepAmountLyd, retainedFloatLyd: sweep.retainedFloatLyd, varianceReasonCategory: input.varianceReasonCategory ?? null, varianceNotes: input.varianceNotes ?? null }).where(eq(shifts.id, shift.id));
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "treasury.shift.closed", subjectType: "shift", subjectId: shift.id, metadata: { totals, reconciliation, sweep, varianceReasonCategory: input.varianceReasonCategory ?? null, varianceNotes: input.varianceNotes ?? null, mainVaultId: mainVault?.id ?? null } });
+  });
+  return { shiftId: shift.id, reconciliation, sweep };
 }

@@ -19,9 +19,11 @@ export function lydToMillis(value: string): number {
 
 export function millisToLyd(value: number): string {
   if (!Number.isSafeInteger(value)) throw new Error("قيمة الدينار خارج النطاق الحسابي الآمن.");
-  const whole = Math.floor(value / LYD_MILLIS);
-  const fraction = (value % LYD_MILLIS).toString().padStart(3, "0");
-  return `${whole}.${fraction}`;
+  const sign = value < 0 ? "-" : "";
+  const absolute = Math.abs(value);
+  const whole = Math.floor(absolute / LYD_MILLIS);
+  const fraction = (absolute % LYD_MILLIS).toString().padStart(3, "0");
+  return `${sign}${whole}.${fraction}`;
 }
 
 export function validateProductPricing(input: { costPrice: string; sellPriceLyd: string; minSellPriceLyd: string }): void {

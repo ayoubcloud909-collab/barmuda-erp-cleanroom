@@ -63,7 +63,7 @@ export const chartAccounts = mysqlTable(
     companyId: varchar("companyId", { length: 24 }).notNull().references(() => companies.id),
     code: varchar("code", { length: 16 }).notNull(),
     nameAr: varchar("nameAr", { length: 240 }).notNull(),
-    category: mysqlEnum("category", ["current_asset", "current_liability", "equity", "revenue", "cost_of_sales"]).notNull(),
+    category: mysqlEnum("category", ["current_asset", "current_liability", "equity", "revenue", "cost_of_sales", "expense"]).notNull(),
     normalBalance: mysqlEnum("normalBalance", ["debit", "credit"]).notNull(),
     isPostable: boolean("isPostable").default(true).notNull(),
     isActive: boolean("isActive").default(true).notNull(),
@@ -316,6 +316,69 @@ export const customers = mysqlTable(
   table => [index("customers_company_branch_name_idx").on(table.companyId, table.branchId, table.displayName), index("customers_company_status_idx").on(table.companyId, table.status)],
 );
 
+/** Physical or operational cash destination inside a company branch. */
+export const treasuries = mysqlTable(
+  "treasuries",
+  {
+    id: varchar("id", { length: 24 }).primaryKey(),
+    companyId: varchar("companyId", { length: 24 }).notNull().references(() => companies.id),
+    branchId: varchar("branchId", { length: 24 }).notNull().references(() => branches.id),
+    code: varchar("code", { length: 64 }).notNull(),
+    displayName: varchar("displayName", { length: 160 }).notNull(),
+    kind: mysqlEnum("kind", ["cash_drawer", "main_vault"]).default("cash_drawer").notNull(),
+    status: mysqlEnum("status", ["active", "archived"]).default("active").notNull(),
+    createdBy: int("createdBy").notNull().references(() => users.id),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  table => [uniqueIndex("treasuries_company_code_idx").on(table.companyId, table.code), index("treasuries_branch_status_idx").on(table.branchId, table.status)],
+);
+
+/** An accountable cashier session; cash payments may post only while this is open. */
+export const shifts = mysqlTable(
+  "shifts",
+  {
+    id: varchar("id", { length: 24 }).primaryKey(),
+    companyId: varchar("companyId", { length: 24 }).notNull().references(() => companies.id),
+    branchId: varchar("branchId", { length: 24 }).notNull().references(() => branches.id),
+    treasuryId: varchar("treasuryId", { length: 24 }).notNull().references(() => treasuries.id),
+    cashierUserId: int("cashierUserId").notNull().references(() => users.id),
+    status: mysqlEnum("status", ["open", "closed"]).default("open").notNull(),
+    openedAt: timestamp("openedAt").defaultNow().notNull(),
+    closedAt: timestamp("closedAt"),
+    openingCashLyd: decimal("openingCashLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    expectedCashLyd: decimal("expectedCashLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    closingCountedCashLyd: decimal("closingCountedCashLyd", { precision: 18, scale: 3 }),
+    varianceLyd: decimal("varianceLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    sweepAmountLyd: decimal("sweepAmountLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    retainedFloatLyd: decimal("retainedFloatLyd", { precision: 18, scale: 3 }).default("0.000").notNull(),
+    varianceReasonCategory: varchar("varianceReasonCategory", { length: 64 }),
+    varianceNotes: varchar("varianceNotes", { length: 1000 }),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  table => [index("shifts_cashier_status_idx").on(table.cashierUserId, table.status), index("shifts_branch_treasury_status_idx").on(table.branchId, table.treasuryId, table.status)],
+);
+
+/** Auditable cash movements that occur during an accountable cashier shift. */
+export const posCashMoves = mysqlTable(
+  "pos_cash_moves",
+  {
+    id: varchar("id", { length: 24 }).primaryKey(),
+    companyId: varchar("companyId", { length: 24 }).notNull().references(() => companies.id),
+    branchId: varchar("branchId", { length: 24 }).notNull().references(() => branches.id),
+    shiftId: varchar("shiftId", { length: 24 }).notNull().references(() => shifts.id),
+    userId: int("userId").notNull().references(() => users.id),
+    type: mysqlEnum("type", ["cash_in", "cash_out"]).notNull(),
+    amountLyd: decimal("amountLyd", { precision: 18, scale: 3 }).notNull(),
+    reasonCategory: varchar("reasonCategory", { length: 64 }).notNull(),
+    notes: varchar("notes", { length: 1000 }),
+    referenceNo: varchar("referenceNo", { length: 160 }),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  table => [index("pos_cash_moves_shift_created_idx").on(table.shiftId, table.createdAt), index("pos_cash_moves_company_branch_idx").on(table.companyId, table.branchId)],
+);
+
 /** Formal LYD invoice header. FX cash conversion remains a separate module and can be referenced later. */
 export const invoices = mysqlTable(
   "invoices",
@@ -323,7 +386,7 @@ export const invoices = mysqlTable(
     id: varchar("id", { length: 24 }).primaryKey(),
     companyId: varchar("companyId", { length: 24 }).notNull().references(() => companies.id),
     branchId: varchar("branchId", { length: 24 }).notNull().references(() => branches.id),
-    shiftId: varchar("shiftId", { length: 24 }),
+    shiftId: varchar("shiftId", { length: 24 }).references(() => shifts.id),
     customerId: varchar("customerId", { length: 24 }).references(() => customers.id),
     invoiceNumber: varchar("invoiceNumber", { length: 64 }).notNull(),
     status: mysqlEnum("status", ["draft", "pending_payment", "posted", "modifying", "cancelled"]).default("draft").notNull(),
