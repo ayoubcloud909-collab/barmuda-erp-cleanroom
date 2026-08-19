@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { TrpcContext } from "./_core/context";
 
-const mocks = vi.hoisted(() => ({ cancelPostedInvoice: vi.fn(), requirePermission: vi.fn(), getAuthorizationContext: vi.fn() }));
-vi.mock("./db", () => ({ cancelPostedInvoice: mocks.cancelPostedInvoice }));
+const mocks = vi.hoisted(() => ({ cancelPostedInvoice: vi.fn(), reopenPostedInvoice: vi.fn(), requirePermission: vi.fn(), getAuthorizationContext: vi.fn() }));
+vi.mock("./db", () => ({ cancelPostedInvoice: mocks.cancelPostedInvoice, reopenPostedInvoice: mocks.reopenPostedInvoice }));
 vi.mock("./authorization", () => ({ getAuthorizationContext: mocks.getAuthorizationContext, requirePermission: mocks.requirePermission }));
 
 import { appRouter } from "./routers";
@@ -19,5 +19,12 @@ describe("POS invoice cancellation router", () => {
     await expect(caller.pos.invoice.cancel({ invoiceId: "invoice-0001", reason: "تصحيح موثق" })).resolves.toEqual({ invoiceId: "invoice-0001", status: "cancelled" });
     expect(mocks.requirePermission).toHaveBeenCalledWith(42, "invoices.void");
     expect(mocks.cancelPostedInvoice).toHaveBeenCalledWith({ invoiceId: "invoice-0001", reason: "تصحيح موثق" }, 42, context);
+  });
+  it("forwards a documented reopen request with the trusted authorization context", async () => {
+    mocks.reopenPostedInvoice.mockResolvedValue({ invoiceId: "invoice-0001", status: "modifying" });
+    const caller = appRouter.createCaller(makeContext());
+    await expect(caller.pos.invoice.reopen({ invoiceId: "invoice-0001", reason: "تصحيح موثق" })).resolves.toEqual({ invoiceId: "invoice-0001", status: "modifying" });
+    expect(mocks.requirePermission).toHaveBeenCalledWith(42, "pos.invoice.create");
+    expect(mocks.reopenPostedInvoice).toHaveBeenCalledWith({ invoiceId: "invoice-0001", reason: "تصحيح موثق" }, 42, context);
   });
 });
