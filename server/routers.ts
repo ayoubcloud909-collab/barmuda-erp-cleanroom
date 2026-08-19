@@ -1,6 +1,6 @@
 import { COOKIE_NAME } from "@shared/const";
 import { getAuthorizationContext, requirePermission } from "./authorization";
-import { cancelPostedInvoice, closeShift, createCashMove, createCategory, createCustomer, createExchangeRate, createProduct, createTreasury, getCompanyBranding, getCurrentShift, getInvoiceGovernance, getTaxSettings, listCatalog, listChartAccounts, listCustomers, listExchangeRates, listRecentInvoices, listShifts, listTaxSettingsAudit, listTreasuries, openShift, postPosInvoice, reopenPostedInvoice, updateCompanyBranding, updateInvoiceGovernance, updateTaxSettings } from "./db";
+import { cancelPostedInvoice, closeShift, createCashMove, createCategory, createCustomer, createExchangeRate, createProduct, createTreasury, getCompanyBranding, getCurrentShift, getInvoiceGovernance, getTaxSettings, importChartAccounts, listCatalog, listChartAccounts, listCustomers, listExchangeRates, listRecentInvoices, listShifts, listTaxSettingsAudit, listTreasuries, openShift, postPosInvoice, reopenPostedInvoice, updateCompanyBranding, updateInvoiceGovernance, updateTaxSettings } from "./db";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { protectedProcedure, publicProcedure, router } from "./_core/trpc";
@@ -15,6 +15,7 @@ import { cashMoveCreateSchema, shiftCloseSchema, shiftOpenSchema, treasuryCreate
 import { posInvoicePostSchema } from "./posContracts";
 import { invoiceCancelSchema, invoiceReopenSchema } from "./invoiceTransitionContracts";
 import { invoiceGovernanceUpdateSchema } from "./invoiceGovernanceContracts";
+import { chartAccountImportSchema } from "./chartAccountContracts";
 
 export const appRouter = router({
   system: systemRouter,
@@ -78,6 +79,7 @@ export const appRouter = router({
   }),
   accounting: router({
     chartAccounts: protectedProcedure.query(async ({ ctx }) => listChartAccounts(await requirePermission(ctx.user.id, "accounting.chart.view"))),
+    importChart: protectedProcedure.input(chartAccountImportSchema).mutation(async ({ ctx, input }) => importChartAccounts(input, ctx.user.id, await requirePermission(ctx.user.id, "accounting.chart.manage"))),
     taxSettings: protectedProcedure.query(async ({ ctx }) => getTaxSettings(await requirePermission(ctx.user.id, "accounting.tax.manage"))),
     taxSettingsAudit: protectedProcedure.query(async ({ ctx }) => listTaxSettingsAudit(await requirePermission(ctx.user.id, "accounting.tax.manage"))),
     updateTaxSettings: protectedProcedure.input(taxSettingsUpdateSchema).mutation(async ({ ctx, input }) => updateTaxSettings(input, ctx.user.id, await requirePermission(ctx.user.id, "accounting.tax.manage"))),

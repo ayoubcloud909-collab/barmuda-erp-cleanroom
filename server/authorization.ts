@@ -46,6 +46,7 @@ export const PERMISSION_CATALOG = [
   { code: "fx.rates.override", module: "fx", displayName: "تجاوز سعر صرف", sensitivity: "critical" },
   { code: "accounting.tax.manage", module: "accounting", displayName: "إدارة إعدادات الضريبة", sensitivity: "critical" },
   { code: "accounting.chart.view", module: "accounting", displayName: "استعراض دليل الحسابات", sensitivity: "standard" },
+  { code: "accounting.chart.manage", module: "accounting", displayName: "استيراد وتحديث دليل الحسابات", sensitivity: "critical" },
   { code: "settings.branding.manage", module: "settings", displayName: "إدارة هوية المؤسسة والإيصالات", sensitivity: "elevated" },
   { code: "settings.invoice_governance.manage", module: "settings", displayName: "إدارة حوكمة الإلغاء وإقفال الوردية", sensitivity: "critical" },
   { code: "reports.daily.view", module: "reports", displayName: "استعراض التقرير اليومي", sensitivity: "standard" },

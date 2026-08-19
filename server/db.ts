@@ -16,6 +16,7 @@ import { reverseJournalLines, validateBalancedJournal } from "./journalRules";
 import type { PosInvoicePostInput } from "./posContracts";
 import type { InvoiceCancelInput, InvoiceReopenInput } from "./invoiceTransitionContracts";
 import type { InvoiceGovernanceUpdateInput } from "./invoiceGovernanceContracts";
+import type { ChartAccountImportInput } from "./chartAccountContracts";
 import { buildPostableInvoice } from "./invoicePostingRules";
 import { calculateCreditDueDate, formatInvoiceNumber } from "./invoiceNumbering";
 import { assertCashPaymentShift } from "./cashShiftRules";
@@ -189,6 +190,28 @@ export async function listExchangeRates(context: AuthorizationContext) {
 export async function listChartAccounts(context: AuthorizationContext) {
   const database = requireDatabase(await getDb());
   return database.select({ id: chartAccounts.id, code: chartAccounts.code, nameAr: chartAccounts.nameAr, category: chartAccounts.category, normalBalance: chartAccounts.normalBalance, isPostable: chartAccounts.isPostable, isActive: chartAccounts.isActive }).from(chartAccounts).where(eq(chartAccounts.companyId, context.companyId)).orderBy(chartAccounts.code);
+}
+
+export async function importChartAccounts(input: ChartAccountImportInput, actorUserId: number, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  return database.transaction(async transaction => {
+    const created: string[] = [];
+    const updated: string[] = [];
+    for (const row of input.rows) {
+      const [existing] = await transaction.select().from(chartAccounts).where(and(eq(chartAccounts.companyId, context.companyId), eq(chartAccounts.code, row.code))).limit(1);
+      if (!existing) {
+        await transaction.insert(chartAccounts).values({ id: nanoid(18), companyId: context.companyId, ...row, createdBy: actorUserId });
+        created.push(row.code);
+        continue;
+      }
+      const [usedLine] = await transaction.select({ id: journalLines.id }).from(journalLines).where(eq(journalLines.accountId, existing.id)).limit(1);
+      if (usedLine && existing.normalBalance !== row.normalBalance) throw new Error(`لا يمكن تغيير طبيعة الحساب ${row.code} بعد ربطه بقيود مرحلة.`);
+      await transaction.update(chartAccounts).set({ nameAr: row.nameAr, category: row.category, isPostable: row.isPostable, isActive: row.isActive, normalBalance: row.normalBalance }).where(eq(chartAccounts.id, existing.id));
+      updated.push(row.code);
+    }
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "accounting.chart.imported", subjectType: "chart_account", subjectId: "batch", metadata: { created, updated } });
+    return { created, updated };
+  });
 }
 
 export async function createExchangeRate(input: ExchangeRateCreateInput, actorUserId: number, context: AuthorizationContext) {
