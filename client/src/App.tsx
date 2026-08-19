@@ -9,6 +9,7 @@ import CatalogWorkspace from "./pages/CatalogWorkspace";
 import PosWorkspace from "./pages/PosWorkspace";
 import TreasuryWorkspace from "./pages/TreasuryWorkspace";
 import CompanySettingsWorkspace from "./pages/CompanySettingsWorkspace";
+import FxRatesWorkspace from "./pages/FxRatesWorkspace";
 import ErpModulePlaceholder from "./pages/ErpModulePlaceholder";
 import NotFound from "./pages/NotFound";
 import { Route, Switch } from "wouter";
@@ -28,7 +29,7 @@ function Router() {
         <Route path="/customers" component={CustomersWorkspace} />
         <Route path="/treasury" component={TreasuryWorkspace} />
         <Route path="/payments">{() => <ModuleRoute path="/payments" />}</Route>
-        <Route path="/finance">{() => <ModuleRoute path="/finance" />}</Route>
+        <Route path="/finance" component={FxRatesWorkspace} />
         <Route path="/operations">{() => <ModuleRoute path="/operations" />}</Route>
         <Route path="/reports">{() => <ModuleRoute path="/reports" />}</Route>
         <Route path="/settings" component={CompanySettingsWorkspace} />

@@ -1,6 +1,6 @@
 import { COOKIE_NAME } from "@shared/const";
 import { getAuthorizationContext, requirePermission } from "./authorization";
-import { closeShift, createCashMove, createCategory, createCustomer, createExchangeRate, createProduct, createTreasury, getCompanyBranding, getCurrentShift, getTaxSettings, listCatalog, listCustomers, listExchangeRates, listShifts, listTaxSettingsAudit, listTreasuries, openShift, postPosInvoice, updateCompanyBranding, updateTaxSettings } from "./db";
+import { cancelPostedInvoice, closeShift, createCashMove, createCategory, createCustomer, createExchangeRate, createProduct, createTreasury, getCompanyBranding, getCurrentShift, getInvoiceGovernance, getTaxSettings, listCatalog, listCustomers, listExchangeRates, listRecentInvoices, listShifts, listTaxSettingsAudit, listTreasuries, openShift, postPosInvoice, reopenPostedInvoice, updateCompanyBranding, updateInvoiceGovernance, updateTaxSettings } from "./db";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { protectedProcedure, publicProcedure, router } from "./_core/trpc";
@@ -13,6 +13,8 @@ import { taxSettingsUpdateSchema } from "./taxSettingsContracts";
 import { companyBrandingUpdateSchema } from "./companyBrandingContracts";
 import { cashMoveCreateSchema, shiftCloseSchema, shiftOpenSchema, treasuryCreateSchema } from "./treasuryContracts";
 import { posInvoicePostSchema } from "./posContracts";
+import { invoiceCancelSchema, invoiceReopenSchema } from "./invoiceTransitionContracts";
+import { invoiceGovernanceUpdateSchema } from "./invoiceGovernanceContracts";
 
 export const appRouter = router({
   system: systemRouter,
@@ -63,7 +65,11 @@ export const appRouter = router({
     branding: protectedProcedure.query(async ({ ctx }) => getCompanyBranding(await requirePermission(ctx.user.id, "pos.invoice.create"))),
     checkoutConfig: protectedProcedure.query(async ({ ctx }) => getTaxSettings(await requirePermission(ctx.user.id, "pos.invoice.create"))),
     invoice: router({
+      list: protectedProcedure.query(async ({ ctx }) => listRecentInvoices(await requirePermission(ctx.user.id, "pos.invoice.create"))),
       post: protectedProcedure.input(posInvoicePostSchema).mutation(async ({ ctx, input }) => postPosInvoice(input, ctx.user.id, await requirePermission(ctx.user.id, "pos.invoice.post"))),
+      // invoices.void هو حد تفويض مالي مستقل؛ وتطبق الخدمة أدناه صلاحيات السياق التشغيلي للمنشئ/الوردية.
+      cancel: protectedProcedure.input(invoiceCancelSchema).mutation(async ({ ctx, input }) => cancelPostedInvoice(input, ctx.user.id, await requirePermission(ctx.user.id, "invoices.void"))),
+      reopen: protectedProcedure.input(invoiceReopenSchema).mutation(async ({ ctx, input }) => reopenPostedInvoice(input, ctx.user.id, await requirePermission(ctx.user.id, "pos.invoice.create"))),
     }),
   }),
   fx: router({
@@ -91,6 +97,8 @@ export const appRouter = router({
   settings: router({
     branding: protectedProcedure.query(async ({ ctx }) => getCompanyBranding(await requirePermission(ctx.user.id, "settings.branding.manage"))),
     updateBranding: protectedProcedure.input(companyBrandingUpdateSchema).mutation(async ({ ctx, input }) => updateCompanyBranding(input, ctx.user.id, await requirePermission(ctx.user.id, "settings.branding.manage"))),
+    invoiceGovernance: protectedProcedure.query(async ({ ctx }) => getInvoiceGovernance(await requirePermission(ctx.user.id, "settings.invoice_governance.manage"))),
+    updateInvoiceGovernance: protectedProcedure.input(invoiceGovernanceUpdateSchema).mutation(async ({ ctx, input }) => updateInvoiceGovernance(input, ctx.user.id, await requirePermission(ctx.user.id, "settings.invoice_governance.manage"))),
   }),
 });
 

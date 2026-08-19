@@ -5,6 +5,8 @@ const positiveAmountSchema = moneySchema.refine(value => Number(value) > 0, "Ø§Ù
 
 export const posInvoicePostSchema = z.object({
   customerId: z.string().trim().min(8).max(24).optional(),
+  creditTermsDays: z.number().int().min(1).max(3650).optional(),
+  creditTermsReason: z.string().trim().min(2).max(500).optional(),
   items: z.array(z.object({
     productId: z.string().trim().min(8).max(24),
     quantity: positiveAmountSchema,

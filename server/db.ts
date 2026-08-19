@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { nanoid } from "nanoid";
-import { auditEvents, chartAccounts, companySettings, customerAccounts, customers, exchangeRates, InsertUser, invoiceItems, invoicePayments, invoiceSequences, invoices, journalEntries, journalLines, posCashMoves, serviceCategories, serviceProducts, shifts, treasuries, users } from "../drizzle/schema";
+import { auditEvents, chartAccounts, companySettings, customerAccounts, customers, exchangeRates, InsertUser, invoiceItems, invoicePayments, invoiceRevisionEvents, invoiceSequences, invoices, journalEntries, journalLines, posCashMoves, serviceCategories, serviceProducts, shifts, treasuries, users } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import type { AuthorizationContext } from "./authorization";
 import type { CustomerCreateInput } from "./customerContracts";
@@ -12,13 +12,16 @@ import type { CompanyBrandingUpdateInput } from "./companyBrandingContracts";
 import type { CashMoveCreateInput, ShiftCloseInput, ShiftOpenInput, TreasuryCreateInput } from "./treasuryContracts";
 import { assertCanOpenShift, reconcileShiftCash } from "./shiftReconciliationRules";
 import { calculateCashSweep } from "./cashSweepRules";
-import { validateBalancedJournal } from "./journalRules";
+import { reverseJournalLines, validateBalancedJournal } from "./journalRules";
 import type { PosInvoicePostInput } from "./posContracts";
+import type { InvoiceCancelInput, InvoiceReopenInput } from "./invoiceTransitionContracts";
+import type { InvoiceGovernanceUpdateInput } from "./invoiceGovernanceContracts";
 import { buildPostableInvoice } from "./invoicePostingRules";
 import { calculateCreditDueDate, formatInvoiceNumber } from "./invoiceNumbering";
 import { assertCashPaymentShift } from "./cashShiftRules";
 import { lydToMillis, millisToLyd, validateSplitPayment } from "./posRules";
 import { shouldProvisionTaxPayableAccount, TAX_PAYABLE_ACCOUNT } from "./taxGovernanceRules";
+import { assertCanCancelInvoice, assertInvoiceTransition, canReopenInvoice, requiresCancelReason } from "./invoiceLifecycleRules";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 
@@ -217,6 +220,22 @@ export async function listTaxSettingsAudit(context: AuthorizationContext) {
   return database.select({ id: auditEvents.id, actorName: users.name, metadata: auditEvents.metadata, occurredAt: auditEvents.occurredAt }).from(auditEvents).innerJoin(users, eq(auditEvents.actorUserId, users.id)).where(and(eq(auditEvents.companyId, context.companyId), eq(auditEvents.branchId, context.branchId), eq(auditEvents.action, "tax_settings_updated"))).orderBy(desc(auditEvents.occurredAt));
 }
 
+export async function getInvoiceGovernance(context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const [settings] = await database.select({ enableStrictShiftLock: companySettings.enableStrictShiftLock, requireCancelReason: companySettings.requireCancelReason }).from(companySettings).where(eq(companySettings.companyId, context.companyId)).limit(1);
+  return settings ?? { enableStrictShiftLock: false, requireCancelReason: false };
+}
+
+export async function updateInvoiceGovernance(input: InvoiceGovernanceUpdateInput, actorUserId: number, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const previous = await getInvoiceGovernance(context);
+  await database.transaction(async transaction => {
+    await transaction.insert(companySettings).values({ companyId: context.companyId, enableStrictShiftLock: input.enableStrictShiftLock, requireCancelReason: input.requireCancelReason, updatedBy: actorUserId }).onDuplicateKeyUpdate({ set: { enableStrictShiftLock: input.enableStrictShiftLock, requireCancelReason: input.requireCancelReason, updatedBy: actorUserId } });
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "invoice_governance_updated", subjectType: "company_settings", subjectId: context.companyId, metadata: { before: previous, after: { enableStrictShiftLock: input.enableStrictShiftLock, requireCancelReason: input.requireCancelReason }, reason: input.reason } });
+  });
+  return getInvoiceGovernance(context);
+}
+
 export async function getCompanyBranding(context: AuthorizationContext) {
   const database = requireDatabase(await getDb());
   const [settings] = await database.select().from(companySettings).where(eq(companySettings.companyId, context.companyId)).limit(1);
@@ -353,7 +372,9 @@ export async function postPosInvoice(input: PosInvoicePostInput, actorUserId: nu
   const posting = buildPostableInvoice({ products, lines: input.items, exchangeRateLyd, taxEnabled: settings?.enableTax ?? false, taxRatePercent: settings?.defaultTaxRate ?? "0.00", canOverridePrice });
   const creditMillis = input.payments.filter(payment => payment.method === "credit_debt").reduce((sum, payment) => sum + lydToMillis(payment.amountLyd), 0);
   const creditAvailableLyd = customer ? millisToLyd(Math.max(0, lydToMillis(customer.creditLimitLyd) - lydToMillis(customer.creditOutstandingLyd))) : "0.000";
-  const dueDate = creditMillis > 0 ? calculateCreditDueDate(now) : undefined;
+  const creditTermsDays = input.creditTermsDays ?? 30;
+  if (creditMillis > 0 && creditTermsDays !== 30 && (!context.permissions.includes("pos.credit.set_terms") || !input.creditTermsReason?.trim())) throw new Error("تعديل أجل البيع الائتماني يتطلب صلاحية وسبباً موثقاً.");
+  const dueDate = creditMillis > 0 ? calculateCreditDueDate(now, creditTermsDays) : undefined;
   validateSplitPayment(posting.totalWithTaxLyd, input.payments.map(payment => ({ method: payment.method, amountLyd: payment.amountLyd, referenceNo: payment.referenceNo, creditDueAt: payment.method === "credit_debt" ? dueDate : undefined })), { hasRegisteredCustomer: Boolean(customer), creditAvailableLyd, hasCreditOverride: context.permissions.includes("customers.credit.override"), creditOverrideReason: context.permissions.includes("customers.credit.override") ? "صلاحية تجاوز ائتماني" : undefined });
   const cashMillis = input.payments.filter(payment => payment.method === "cash").reduce((sum, payment) => sum + lydToMillis(payment.amountLyd), 0);
   const [cashShift] = await database.select({ id: shifts.id, status: shifts.status, treasuryId: shifts.treasuryId }).from(shifts).where(and(eq(shifts.companyId, context.companyId), eq(shifts.branchId, context.branchId), eq(shifts.cashierUserId, actorUserId), eq(shifts.status, "open"))).limit(1);
@@ -366,7 +387,7 @@ export async function postPosInvoice(input: PosInvoicePostInput, actorUserId: nu
     const [sequence] = await transaction.select().from(invoiceSequences).where(and(eq(invoiceSequences.companyId, context.companyId), eq(invoiceSequences.fiscalYear, fiscalYear))).limit(1).for("update");
     if (!sequence) throw new Error("تعذر حجز تسلسل الفاتورة.");
     const invoiceNumber = formatInvoiceNumber(fiscalYear, sequence.lastNumber);
-    await transaction.insert(invoices).values({ id: invoiceId, companyId: context.companyId, branchId: context.branchId, shiftId: cashMillis > 0 ? cashShift!.id : null, customerId: customer?.id ?? null, invoiceNumber, status: "posted", totalBeforeDiscountLyd: posting.totalBeforeDiscountLyd, totalDiscountLyd: posting.totalDiscountLyd, totalLyd: posting.totalWithTaxLyd, totalCostLyd: posting.totalCostLyd, totalPaidLyd: posting.totalWithTaxLyd, totalCreditLyd: millisToLyd(creditMillis), taxEnabledSnapshot: posting.taxEnabledSnapshot, taxRateSnapshot: posting.taxRateSnapshot, taxAmountLyd: posting.taxAmountLyd, exchangeRateLyd, dueDate: dueDate ?? null, postedAt: now, createdBy: actorUserId });
+    await transaction.insert(invoices).values({ id: invoiceId, companyId: context.companyId, branchId: context.branchId, shiftId: cashMillis > 0 ? cashShift!.id : null, customerId: customer?.id ?? null, invoiceNumber, status: "posted", totalBeforeDiscountLyd: posting.totalBeforeDiscountLyd, totalDiscountLyd: posting.totalDiscountLyd, totalLyd: posting.totalWithTaxLyd, totalCostLyd: posting.totalCostLyd, totalPaidLyd: posting.totalWithTaxLyd, totalCreditLyd: millisToLyd(creditMillis), taxEnabledSnapshot: posting.taxEnabledSnapshot, taxRateSnapshot: posting.taxRateSnapshot, taxAmountLyd: posting.taxAmountLyd, exchangeRateLyd, dueDate: dueDate ?? null, creditTermsDays, postedAt: now, createdBy: actorUserId });
     await transaction.insert(invoiceItems).values(posting.items.map(item => ({ id: nanoid(18), invoiceId, productId: item.product.id, productNameSnapshot: item.product.name, skuSnapshot: item.product.sku, quantity: item.line.quantity, costCurrencySnapshot: item.product.costCurrency, unitCostSourceSnapshot: item.product.costPrice, unitCostUsd: item.snapshot.unitCostUsd, costExchangeRateLyd: item.snapshot.exchangeRateLyd, unitCostLyd: item.snapshot.unitCostLyd, standardUnitPriceLyd: item.product.sellPriceLyd, minUnitPriceLyd: item.product.minSellPriceLyd, appliedUnitPriceLyd: item.appliedUnitPriceLyd, discountLyd: item.price.discountLyd, lineTotalLyd: item.price.lineTotalLyd, pricingOverrideReason: item.line.priceOverrideReason ?? null, pricingOverrideBy: item.line.priceOverrideReason ? actorUserId : null })));
     await transaction.insert(invoicePayments).values(input.payments.map(payment => ({ id: nanoid(18), invoiceId, companyId: context.companyId, branchId: context.branchId, paymentMethod: payment.method, amountLyd: payment.amountLyd, treasuryId: payment.method === "cash" ? cashShift!.treasuryId : null, referenceNo: payment.referenceNo ?? null, creditDueAt: payment.method === "credit_debt" ? dueDate : null, createdBy: actorUserId })));
     const accountCodes = ["1102", "1103", "1104", "1201", "2101", "2301", "4001", "5001"];
@@ -383,7 +404,71 @@ export async function postPosInvoice(input: PosInvoicePostInput, actorUserId: nu
     const writeJournal = async (sourceType: string, description: string, lines: Array<{ accountCode: string; debitLyd: string; creditLyd: string }>) => { const entryId = nanoid(18); await transaction.insert(journalEntries).values({ id: entryId, companyId: context.companyId, branchId: context.branchId, sourceType, sourceId: invoiceId, description, createdBy: actorUserId }); await transaction.insert(journalLines).values(lines.map(line => ({ id: nanoid(18), journalEntryId: entryId, accountId: accountId(line.accountCode), debitLyd: line.debitLyd, creditLyd: line.creditLyd, memo: description }))); };
     await writeJournal("invoice_revenue", `إيراد الفاتورة ${invoiceNumber}`, revenueLines);
     await writeJournal("invoice_cogs", `تكلفة الفاتورة ${invoiceNumber}`, cogsLines);
-    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "pos.invoice.posted", subjectType: "invoice", subjectId: invoiceId, metadata: { invoiceNumber, paymentMethods: input.payments.map(payment => payment.method), totalLyd: posting.totalWithTaxLyd, shiftId: cashMillis > 0 ? cashShift!.id : null, exchangeRateLyd } });
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "pos.invoice.posted", subjectType: "invoice", subjectId: invoiceId, metadata: { invoiceNumber, paymentMethods: input.payments.map(payment => payment.method), totalLyd: posting.totalWithTaxLyd, shiftId: cashMillis > 0 ? cashShift!.id : null, exchangeRateLyd, creditTermsDays: creditMillis > 0 ? creditTermsDays : null, creditTermsReason: creditMillis > 0 ? input.creditTermsReason?.trim() || null : null } });
     return { invoiceId, invoiceNumber, totalLyd: posting.totalWithTaxLyd, payments: input.payments, items: posting.items.map(item => ({ name: item.product.name, quantity: item.line.quantity, lineTotalLyd: item.price.lineTotalLyd })), taxAmountLyd: posting.taxAmountLyd, dueDate: dueDate ?? null };
   });
+}
+
+export async function cancelPostedInvoice(input: InvoiceCancelInput, actorUserId: number, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const now = new Date();
+  return database.transaction(async transaction => {
+    const [invoice] = await transaction.select().from(invoices).where(and(eq(invoices.id, input.invoiceId), eq(invoices.companyId, context.companyId), eq(invoices.branchId, context.branchId))).limit(1).for("update");
+    if (!invoice) throw new Error("الفاتورة المطلوبة غير متاحة ضمن الفرع النشط.");
+    assertInvoiceTransition(invoice.status, "cancelled");
+    const [settings] = await transaction.select({ requireCancelReason: companySettings.requireCancelReason, enableStrictShiftLock: companySettings.enableStrictShiftLock }).from(companySettings).where(eq(companySettings.companyId, context.companyId)).limit(1);
+    const [invoiceShift] = invoice.shiftId ? await transaction.select({ status: shifts.status }).from(shifts).where(eq(shifts.id, invoice.shiftId)).limit(1) : [];
+    assertCanCancelInvoice({ isCreator: invoice.createdBy === actorUserId, shiftStatus: invoiceShift?.status, hasEditOthers: context.permissions.includes("pos.invoice.edit_others"), hasReopenPermission: context.permissions.includes("pos.invoice.reopen") });
+    if (requiresCancelReason({ requireCancelReason: settings?.requireCancelReason ?? false, strictShiftLock: settings?.enableStrictShiftLock ?? false, shiftStatus: invoiceShift?.status }) && !input.reason?.trim()) throw new Error("سياسة المؤسسة تتطلب سبباً لإلغاء هذه الفاتورة.");
+    const postedEntries = await transaction.select({ entryId: journalEntries.id, description: journalEntries.description }).from(journalEntries).where(and(eq(journalEntries.companyId, context.companyId), eq(journalEntries.branchId, context.branchId), eq(journalEntries.sourceId, invoice.id), inArray(journalEntries.sourceType, ["invoice_revenue", "invoice_cogs"]), eq(journalEntries.status, "posted"))).for("update");
+    if (postedEntries.length < 2) throw new Error("قيود الفاتورة الأصلية غير مكتملة ولا يمكن إلغاؤها بأمان.");
+    const reversalEntryIds: string[] = [];
+    for (const entry of postedEntries) {
+      const lines = await transaction.select({ accountId: journalLines.accountId, debitLyd: journalLines.debitLyd, creditLyd: journalLines.creditLyd }).from(journalLines).where(eq(journalLines.journalEntryId, entry.entryId));
+      const reversed = reverseJournalLines(lines.map(line => ({ accountCode: line.accountId, debitLyd: line.debitLyd, creditLyd: line.creditLyd })));
+      const reversalEntryId = nanoid(18);
+      reversalEntryIds.push(reversalEntryId);
+      await transaction.insert(journalEntries).values({ id: reversalEntryId, companyId: context.companyId, branchId: context.branchId, sourceType: "invoice_cancellation_reversal", sourceId: invoice.id, description: `قيد عكسي لإلغاء ${invoice.invoiceNumber}`, reversedEntryId: entry.entryId, createdBy: actorUserId, postedAt: now });
+      await transaction.insert(journalLines).values(reversed.map((line, index) => ({ id: nanoid(18), journalEntryId: reversalEntryId, accountId: lines[index]!.accountId, debitLyd: line.debitLyd, creditLyd: line.creditLyd, memo: `عكس ${entry.description}` })));
+      await transaction.update(journalEntries).set({ status: "reversed", reversedEntryId: reversalEntryId }).where(eq(journalEntries.id, entry.entryId));
+    }
+    await transaction.update(invoices).set({ status: "cancelled", cancelledAt: now }).where(eq(invoices.id, invoice.id));
+    await transaction.insert(invoiceRevisionEvents).values({ id: nanoid(18), invoiceId: invoice.id, companyId: context.companyId, branchId: context.branchId, actorUserId, action: "cancelled", reason: input.reason?.trim() || null, diff: { status: { before: invoice.status, after: "cancelled" }, reversalEntryIds } });
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "invoice.cancelled", subjectType: "invoice", subjectId: invoice.id, metadata: { invoiceNumber: invoice.invoiceNumber, reason: input.reason?.trim() || null, reversalEntryIds } });
+    return { invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, status: "cancelled" as const, reversalEntryIds };
+  });
+}
+
+export async function reopenPostedInvoice(input: InvoiceReopenInput, actorUserId: number, context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  const now = new Date();
+  return database.transaction(async transaction => {
+    const [invoice] = await transaction.select().from(invoices).where(and(eq(invoices.id, input.invoiceId), eq(invoices.companyId, context.companyId), eq(invoices.branchId, context.branchId))).limit(1).for("update");
+    if (!invoice) throw new Error("الفاتورة المطلوبة غير متاحة ضمن الفرع النشط.");
+    assertInvoiceTransition(invoice.status, "modifying");
+    const [invoiceShift] = invoice.shiftId ? await transaction.select({ status: shifts.status }).from(shifts).where(eq(shifts.id, invoice.shiftId)).limit(1) : [];
+    const permitted = canReopenInvoice({ isCreator: invoice.createdBy === actorUserId, shiftIsOpen: invoiceShift?.status !== "closed", hasEditOthers: context.permissions.includes("pos.invoice.edit_others"), hasReopenPermission: context.permissions.includes("pos.invoice.reopen"), reason: input.reason });
+    if (!permitted) throw new Error("إعادة فتح هذه الفاتورة تتطلب صلاحية مناسبة أو سبباً موثقاً بعد إقفال الوردية.");
+    const postedEntries = await transaction.select({ entryId: journalEntries.id, description: journalEntries.description }).from(journalEntries).where(and(eq(journalEntries.companyId, context.companyId), eq(journalEntries.branchId, context.branchId), eq(journalEntries.sourceId, invoice.id), inArray(journalEntries.sourceType, ["invoice_revenue", "invoice_cogs"]), eq(journalEntries.status, "posted"))).for("update");
+    if (postedEntries.length < 2) throw new Error("قيود الفاتورة الأصلية غير مكتملة ولا يمكن إعادة فتحها بأمان.");
+    const reversalEntryIds: string[] = [];
+    for (const entry of postedEntries) {
+      const lines = await transaction.select({ accountId: journalLines.accountId, debitLyd: journalLines.debitLyd, creditLyd: journalLines.creditLyd }).from(journalLines).where(eq(journalLines.journalEntryId, entry.entryId));
+      const reversed = reverseJournalLines(lines.map(line => ({ accountCode: line.accountId, debitLyd: line.debitLyd, creditLyd: line.creditLyd })));
+      const reversalEntryId = nanoid(18);
+      reversalEntryIds.push(reversalEntryId);
+      await transaction.insert(journalEntries).values({ id: reversalEntryId, companyId: context.companyId, branchId: context.branchId, sourceType: "invoice_reopen_reversal", sourceId: invoice.id, description: `عكس مؤقت لإعادة فتح ${invoice.invoiceNumber}`, reversedEntryId: entry.entryId, createdBy: actorUserId, postedAt: now });
+      await transaction.insert(journalLines).values(reversed.map((line, index) => ({ id: nanoid(18), journalEntryId: reversalEntryId, accountId: lines[index]!.accountId, debitLyd: line.debitLyd, creditLyd: line.creditLyd, memo: `عكس مؤقت ${entry.description}` })));
+      await transaction.update(journalEntries).set({ status: "reversed", reversedEntryId: reversalEntryId }).where(eq(journalEntries.id, entry.entryId));
+    }
+    await transaction.update(invoices).set({ status: "modifying", reopenedAt: now, reopenedBy: actorUserId, reopenReason: input.reason?.trim() || null }).where(eq(invoices.id, invoice.id));
+    await transaction.insert(invoiceRevisionEvents).values({ id: nanoid(18), invoiceId: invoice.id, companyId: context.companyId, branchId: context.branchId, actorUserId, action: "reopened", reason: input.reason?.trim() || null, diff: { status: { before: invoice.status, after: "modifying" }, reversalEntryIds } });
+    await transaction.insert(auditEvents).values({ id: nanoid(18), companyId: context.companyId, branchId: context.branchId, actorUserId, action: "invoice.reopened", subjectType: "invoice", subjectId: invoice.id, metadata: { invoiceNumber: invoice.invoiceNumber, reason: input.reason?.trim() || null, reversalEntryIds, shiftStatus: invoiceShift?.status ?? null } });
+    return { invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, status: "modifying" as const, reversalEntryIds };
+  });
+}
+
+export async function listRecentInvoices(context: AuthorizationContext) {
+  const database = requireDatabase(await getDb());
+  return database.select({ id: invoices.id, invoiceNumber: invoices.invoiceNumber, status: invoices.status, totalLyd: invoices.totalLyd, createdAt: invoices.createdAt, postedAt: invoices.postedAt, customerName: customers.displayName }).from(invoices).leftJoin(customers, eq(invoices.customerId, customers.id)).where(and(eq(invoices.companyId, context.companyId), eq(invoices.branchId, context.branchId))).orderBy(desc(invoices.createdAt)).limit(20);
 }
